@@ -1,0 +1,19 @@
+# Daily: are the pins still FLOP's current ones? Read-only (GitHub release API, FLOP's prep kit page, the genesis of
+# FLOP's public Testnet RPC). A failure means this repository is out of date: update the pins by hand, never here.
+name: pins
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pins:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pins against FLOP's live sources
+        run: bash tests/pins_online.sh ./flop-validator

@@ -1,0 +1,1290 @@
+#!/usr/bin/env bash
+# flop-validator: run FLOP's keyless Testnet host check on one Linux machine, and write the receipt to post on your
+# FLOP operator application.
+#
+# MIT licence: https://github.com/Syphiliis/flop-validator
+# It follows section 3 of FLOP's validator prep kit (https://docs.flop.network/testnet-validator-prep/), step by step:
+# Docker Engine 28+, FLOP's pinned chain spec and node image, a keyless observer node, then the sync, restart and
+# peer-identity observations. It never creates, imports or reads an account key or a session key, and signs nothing.
+#
+#   sudo ./flop-validator setup --public-ip <IPv4>      everything below, in order; run it again until it exits 0
+#   sudo ./flop-validator preflight | install | start | check | status | receipt | stop | version | help
+#
+# Exit codes: 0 done, 1 failed (read the FIX: line), 2 wrong usage, 3 not finished yet: run the same command again.
+set -uo pipefail
+umask 022
+
+readonly FLOP_VALIDATOR_VERSION=0.1.0
+readonly REPO=https://github.com/Syphiliis/flop-validator
+
+# Pinned inputs, from FLOP's release "FLOP Testnet v0.1.0-early.1" (https://github.com/flop-labs/network/releases)
+# and section 3 of FLOP's validator prep kit, both read on 2026-11-26. A hash is written as four groups of 16 hex
+# characters, joined when used.
+readonly RELEASE_TAG=testnet/v0.1.0-early.1
+readonly RELEASE_API='https://api.github.com/repos/flop-labs/network/releases?per_page=30'
+readonly SPEC_NAME=flop_testnet-918abd58fb16306b.raw.json
+readonly SPEC_URL=https://github.com/flop-labs/network/releases/download/$RELEASE_TAG/$SPEC_NAME
+readonly SPEC_SHA256_GROUPS="485ecb44635609ab 261ea3002c3c9fdc 7a5dab38caf28a86 f654cadf443893be"
+readonly GENESIS_GROUPS="918abd58fb16306b 30ef3886514cfaeb ffecb4de43e82b6f 8ec4795c43cfd800"
+readonly IMAGE=ghcr.io/flop-labs/flop-core/node-testnet:v0.1.486
+readonly IMAGE_DIGEST_GROUPS="811c84ccc5c49a56 08da8d5aaef16f6b 076b70b9b7bc26f7 a292445c391711ea"
+readonly SPEC_SHA256=${SPEC_SHA256_GROUPS// /}
+readonly GENESIS=0x${GENESIS_GROUPS// /}
+readonly IMAGE_REF=$IMAGE@sha256:${IMAGE_DIGEST_GROUPS// /}
+readonly REFERENCE_RPC=https://testnet.flop.network/ # FLOP's public Testnet RPC, read-only methods only
+readonly LOCAL_RPC=http://127.0.0.1:9944/
+readonly PREP_KIT=https://docs.flop.network/testnet-validator-prep/
+readonly APPLICATION_FORM='https://github.com/flop-labs/network/issues/new?template=operator-application.yml'
+# Names from the prep kit: FLOP's later steps (docker rm -f, docker volume rm) use them as they are
+readonly CONTAINER=flop-testnet-observer
+readonly VOLUME=flop-testnet-data
+# Docker's apt signing key (https://docs.docker.com/engine/install/ubuntu/), primary key fingerprint
+readonly DOCKER_KEY_FPR=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
+readonly MIN_DOCKER=28
+readonly PACKAGES=(ca-certificates curl jq netcat-openbsd util-linux)
+readonly WAIT_BETWEEN=60  # seconds between observation 1 and observation 2 (FLOP's RPC replica guide)
+readonly MAX_LAG=100      # finalized blocks behind the reference before the node counts as synced
+readonly STALL_LIMIT=900  # seconds after the restart before a finality that does not advance is a failure
+readonly MIN_FREE_GB=100
+
+# Tests only: a directory that stands for / (paths only; it never turns a check off)
+readonly ROOTFS=${FLOP_VALIDATOR_TEST_ROOT:-}
+readonly STATE=$ROOTFS/var/lib/flop-validator
+readonly SPEC=$STATE/chain.raw.json
+readonly CHECK=$STATE/check
+readonly RUN=$STATE/run
+
+OPT_IP='' OPT_PROVIDER='' OPT_REGION='' OPT_REACH='' OPT_REACH_DETAIL='' MAX_WAIT=90
+SET_KEYS=() FAILED=0 LOCKED=0 DEADLINE=0 CMD=flop-validator
+O_UTC='' O_LOCAL='' O_REF='' O_COMMON='' O_HASH='' O_PEERS='' O_PEER='' O_WHY=''
+C_STATUS='' C_IMAGE='' C_ARGS='' NODE_ARGS=() RUN_ARGS=()
+
+# ---------------------------------------------------------------------------------------------------------------
+# Output: one line per fact, with a prefix a program can read
+
+ok() { printf 'OK: %s\n' "$*"; }
+info() { printf 'INFO: %s\n' "$*"; }
+warn() { printf 'WARN: %s\n' "$*"; }
+fail() {
+  printf 'FAIL: %s\n' "$*"
+  FAILED=1
+}
+fix() { printf 'FIX: %s\n' "$*"; }
+waiting() { printf 'WAIT: %s\n' "$*"; }
+next() { printf 'NEXT: %s\n' "$*"; }
+usage_error() {
+  printf 'FAIL: %s\n' "$1"
+  printf 'FIX: %s\n' "${2:-run: flop-validator help}"
+  printf 'RESULT: %s 2 usage\n' "$CMD"
+  exit 2
+}
+
+now() { date +%s; }
+utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+sha256() { sha256sum "$1" | cut -d' ' -f1; }
+have() { command -v "$1" > /dev/null 2>&1; }
+remaining() { echo $((DEADLINE - $(now))); }
+# net_time DEFAULT FLOOR: the --max-time of the next network call, capped by the time left in this run (minus 2 s);
+# code 1 when less than FLOOR seconds are left: the caller returns 3 before it starts the call
+net_time() {
+  local r
+  r=$(($(remaining) - 2))
+  [ "$r" -ge "$2" ] || return 1
+  [ "$r" -lt "$1" ] || r=$1
+  echo "$r"
+}
+# download URL FILE DEFAULT FLOOR: 0 done; 1 failed; 3 no time left, or cut by this run's time limit. A failed or cut
+# download leaves no file behind.
+download() {
+  local t rc=0
+  rm -f "$2"
+  if ! t=$(net_time "$3" "$4"); then
+    out_of_time "download ${1##*/}"
+    return 3
+  fi
+  curl -fsSL --max-time "$t" "$1" -o "$2" || rc=$?
+  [ "$rc" != 0 ] || return 0
+  rm -f "$2"
+  if [ "$rc" = 28 ] && [ "$t" -lt "$3" ]; then
+    waiting "the download of ${1##*/} was cut by this run's time limit (--max-wait $MAX_WAIT), nothing kept: run the same command again"
+    return 3
+  fi
+  return 1
+}
+out_of_time() { waiting "not enough time left in this run (--max-wait $MAX_WAIT) to $1: run the same command again"; }
+
+# ---------------------------------------------------------------------------------------------------------------
+# Options
+
+# A free-text value of the receipt, posted in FLOP's public issue: one short line of plain characters, with no
+# mention (@) and no link (://)
+check_text() {
+  local re='^[A-Za-z0-9 ._,:/()+-]*$'
+  [ ${#2} -le 120 ] && [[ $2 =~ $re ]] && [[ $2 != *://* ]] ||
+    usage_error "$1 accepts at most 120 letters, digits, spaces and . , : / ( ) + -, with no @ and no link (://)" \
+      "shorten or simplify the $1 value; no mention and no link in FLOP's public issue"
+}
+
+# ip_kind IPV4: public, reserved (private, loopback, shared, documentation, multicast...) or invalid
+ip_kind() {
+  local n='(0|[1-9][0-9]{0,2})' a b c d
+  [[ $1 =~ ^$n\.$n\.$n\.$n$ ]] || {
+    echo invalid
+    return
+  }
+  a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]} c=${BASH_REMATCH[3]} d=${BASH_REMATCH[4]}
+  if ((a > 255 || b > 255 || c > 255 || d > 255)); then
+    echo invalid
+  elif ((a == 0 || a == 10 || a == 127 || a >= 224)) || ((a == 100 && b >= 64 && b <= 127)) ||
+    ((a == 169 && b == 254)) || ((a == 172 && b >= 16 && b <= 31)) || ((a == 192 && b == 168)) ||
+    ((a == 192 && b == 0 && (c == 0 || c == 2))) || ((a == 198 && (b == 18 || b == 19))) ||
+    ((a == 198 && b == 51 && c == 100)) || ((a == 203 && b == 0 && c == 113)); then
+    echo reserved
+  else
+    echo public
+  fi
+}
+
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --public-ip | --provider | --region | --reachability | --reachability-detail | --max-wait)
+        [ $# -ge 2 ] || usage_error "$1 needs a value"
+        case $1 in
+          --public-ip)
+            case $(ip_kind "$2") in
+              invalid) usage_error "--public-ip $2 is not an IPv4 address" "pass the public IPv4 address of this machine" ;;
+              reserved) usage_error "--public-ip $2 is a private or reserved address: other nodes cannot reach it" \
+                "pass the public IPv4 address of this machine (your VPS provider's panel shows it)" ;;
+            esac
+            OPT_IP=$2
+            SET_KEYS+=(public_ip)
+            ;;
+          --provider)
+            check_text --provider "$2"
+            OPT_PROVIDER=$2
+            SET_KEYS+=(provider)
+            ;;
+          --region)
+            check_text --region "$2"
+            OPT_REGION=$2
+            SET_KEYS+=(region)
+            ;;
+          --reachability)
+            case $2 in ok | failed | pending) ;; *) usage_error "--reachability is ok, failed or pending" ;; esac
+            OPT_REACH=$2
+            SET_KEYS+=(reachability)
+            ;;
+          --reachability-detail)
+            check_text --reachability-detail "$2"
+            OPT_REACH_DETAIL=$2
+            SET_KEYS+=(reachability_detail)
+            ;;
+          --max-wait)
+            [[ $2 =~ ^[0-9]{1,4}$ ]] || usage_error "--max-wait is a number of seconds (0 to 9999)"
+            MAX_WAIT=$((10#$2))
+            ;;
+        esac
+        shift 2
+        ;;
+      *) usage_error "unknown option: $1" ;;
+    esac
+  done
+}
+
+# Options are kept in $STATE/options, so a re-run needs none. Read as data, never sourced.
+opt_saved() {
+  [ -f "$STATE/options" ] || return 0
+  sed -n "s/^$1=//p" "$STATE/options" | tail -n 1
+}
+load_options() {
+  [ -n "$OPT_IP" ] || OPT_IP=$(opt_saved public_ip)
+  [ -n "$OPT_PROVIDER" ] || OPT_PROVIDER=$(opt_saved provider)
+  [ -n "$OPT_REGION" ] || OPT_REGION=$(opt_saved region)
+  [ -n "$OPT_REACH" ] || OPT_REACH=$(opt_saved reachability)
+  [ -n "$OPT_REACH_DETAIL" ] || OPT_REACH_DETAIL=$(opt_saved reachability_detail)
+}
+save_options() {
+  local key value tmp
+  [ "${#SET_KEYS[@]}" -gt 0 ] || return 0
+  tmp=$STATE/options.tmp
+  : > "$tmp"
+  for key in public_ip provider region reachability reachability_detail; do
+    case $key in
+      public_ip) value=$OPT_IP ;;
+      provider) value=$OPT_PROVIDER ;;
+      region) value=$OPT_REGION ;;
+      reachability) value=$OPT_REACH ;;
+      reachability_detail) value=$OPT_REACH_DETAIL ;;
+    esac
+    [ -z "$value" ] || printf '%s=%s\n' "$key" "$value" >> "$tmp"
+  done
+  mv "$tmp" "$STATE/options"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# State and lock
+
+require_root() {
+  [ "$(id -u)" = 0 ] && return 0
+  fail "this command needs root"
+  fix "run it with sudo: sudo ./flop-validator $1"
+  return 1
+}
+init_state() {
+  if ! mkdir -p "$STATE" "$RUN" "$CHECK" || ! chmod 700 "$STATE"; then
+    fail "cannot create $STATE"
+    return 1
+  fi
+}
+# One flop-validator at a time: a second one says "retry" (code 3) instead of waiting
+take_lock() {
+  [ "$LOCKED" = 0 ] || return 0
+  if ! have flock; then
+    fail "flock is missing"
+    fix "install it: sudo apt-get install -y util-linux"
+    return 1
+  fi
+  exec 9> "$STATE/.lock"
+  if ! flock -n 9; then
+    waiting "another flop-validator command is running on this machine"
+    return 3
+  fi
+  LOCKED=1
+}
+# prepare COMMAND: root, state directory, lock, options, and the time this run must return by
+prepare() {
+  require_root "$1" || return 1
+  init_state || return 1
+  take_lock || return $?
+  load_options
+  save_options
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Host facts
+
+os_field() { sed -n "s/^$1=//p" "$ROOTFS/etc/os-release" 2> /dev/null | tr -d '"' | head -n 1; }
+os_supported() {
+  case "$(os_field ID) $(os_field VERSION_ID)" in
+    "ubuntu 22.04" | "ubuntu 24.04" | "debian 12") return 0 ;;
+  esac
+  return 1
+}
+check_os() {
+  if os_supported; then
+    ok "OS: $(os_field PRETTY_NAME)"
+  else
+    fail "OS: $(os_field PRETTY_NAME): not supported (Ubuntu 22.04 or 24.04, or Debian 12)"
+    fix "reinstall the machine with Ubuntu 24.04 (your VPS provider's panel), then run the same command again"
+  fi
+}
+check_arch() {
+  local arch
+  arch=$(uname -m)
+  if [ "$arch" = x86_64 ]; then
+    ok "architecture: x86_64 (amd64)"
+  else
+    fail "architecture: $arch: FLOP publishes its Testnet node for linux/amd64 only"
+    fix "use an x86_64 (amd64) machine"
+  fi
+}
+uses_systemd() { [ "$(cat "$ROOTFS/proc/1/comm" 2> /dev/null)" = systemd ] && have systemd-run && have systemctl; }
+
+docker_client_version() { docker --version 2> /dev/null | sed -n 's/^Docker version \([0-9][0-9.]*\).*/\1/p'; }
+docker_server_version() { docker version --format '{{.Server.Version}}' 2> /dev/null; }
+major() { printf '%s' "${1%%.*}"; }
+
+# docker_fix VERSION: Docker is too old; never removed by this tool
+docker_too_old() {
+  fail "Docker $1 is installed; FLOP's Testnet needs Docker Engine $MIN_DOCKER or newer"
+  fix "upgrade Docker from Docker's own apt repository (https://docs.docker.com/engine/install/ubuntu/), or start from a fresh machine; this tool never removes an installed Docker"
+}
+
+check_docker() { # preflight
+  local v path
+  if ! have docker; then
+    ok "Docker: not installed yet (install adds Docker Engine from Docker's apt repository)"
+    return 0
+  fi
+  path=$(readlink -f "$(command -v docker)" 2> /dev/null || command -v docker)
+  if [[ $path == /snap/* ]]; then
+    fail "Docker is installed as a snap, which cannot mount the chain spec from $STATE"
+    fix "tell the user: Docker installed as a snap blocks this check; this tool never stops or removes other software; use a clean machine (a fresh Ubuntu 24.04 without Docker)"
+    return 0
+  fi
+  v=$(docker_server_version)
+  [ -n "$v" ] || v=$(docker_client_version)
+  if [ -z "$v" ]; then
+    warn "Docker: cannot read its version (is the daemon running? sudo systemctl start docker)"
+  elif [ "$(major "$v")" -lt "$MIN_DOCKER" ] 2> /dev/null; then
+    docker_too_old "$v"
+  else
+    ok "Docker: $v"
+  fi
+}
+
+check_resources() {
+  local cores mem_kb gb free_gb dir
+  cores=$(nproc 2> /dev/null || echo 0)
+  mem_kb=$(awk '/^MemTotal:/ {print $2}' "$ROOTFS/proc/meminfo" 2> /dev/null)
+  gb=$(((${mem_kb:-0} + 524288) / 1048576))
+  info "CPU: $cores cores; RAM: $gb GB (FLOP's production reference: 8 physical cores at 3.4 GHz or faster, 32 GB ECC RAM, 64 GB recommended)"
+  [ "$cores" -ge 8 ] || warn "fewer than 8 cores: record the capacity you actually have in your application"
+  [ "$gb" -ge 31 ] || warn "less than 32 GB of RAM: record the capacity you actually have in your application"
+  dir=$ROOTFS/var/lib/docker
+  [ -d "$dir" ] || dir=$ROOTFS/var/lib
+  free_gb=$(df -Pk "$dir" 2> /dev/null | awk 'NR == 2 {print int($4 / 1048576)}')
+  if [ -z "$free_gb" ]; then
+    warn "cannot read the free disk space"
+  elif [ "$free_gb" -lt "$MIN_FREE_GB" ]; then
+    warn "only $free_gb GB free for Docker data: the archive node grows over time (FLOP's reference: 4 TB NVMe)"
+  else
+    ok "disk: $free_gb GB free for Docker data"
+  fi
+}
+
+tailscale_found() { have tailscale || ip -o link show tailscale0 > /dev/null 2>&1; }
+check_tailscale() {
+  if tailscale_found; then
+    warn "Tailscale is on this host: FLOP's form asks for 'No Tailscale on this keyless host'; the receipt will say Tailscale was found"
+  else
+    ok "no Tailscale on this host"
+  fi
+}
+
+detect_ip() { ip -4 -o route get 1.1.1.1 2> /dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1; }
+# resolve_ip: OPT_IP from the option, the saved options or the machine's own route; 1 when none is public
+resolve_ip() {
+  local d
+  if [ -z "$OPT_IP" ]; then
+    d=$(detect_ip)
+    if [ -n "$d" ] && [ "$(ip_kind "$d")" = public ]; then
+      OPT_IP=$d
+      info "public IPv4 detected: $d (pass --public-ip to choose another)"
+    else
+      fail "no public IPv4 found on this machine${d:+ (its route uses $d)}"
+      fix "pass it: sudo ./flop-validator <command> --public-ip <the public IPv4 of this machine>"
+      return 1
+    fi
+  fi
+  if ip -4 -o addr show 2> /dev/null | grep -q "inet $OPT_IP/"; then
+    ok "public IPv4: $OPT_IP"
+  else
+    warn "public IPv4 $OPT_IP is not on a network interface of this machine (NAT?): make sure TCP 30333 reaches this machine"
+  fi
+}
+
+# Ports FLOP's node uses: 30333 (P2P), 9944 (RPC) and 9615 (metrics); only flop-testnet-observer may hold them
+addon_trace() {
+  local p out=()
+  for p in /opt/flop /etc/flop /var/lib/flop; do [ ! -e "$ROOTFS$p" ] || out+=("$p"); done
+  if have docker; then
+    while IFS='|' read -r name image; do
+      [ -n "$name" ] && [ "$name" != "$CONTAINER" ] && [[ $image == ghcr.io/flop-labs/* ]] && out+=("container $name")
+    done < <(docker ps -a --format '{{.Names}}|{{.Image}}' 2> /dev/null)
+  fi
+  [ "${#out[@]}" = 0 ] || printf '%s\n' "${out[*]}"
+}
+check_ports() {
+  local port addr users name proc ports found=0 trace
+  if have ss; then
+    while read -r addr users; do
+      port=${addr##*:}
+      case $port in 30333 | 9944 | 9615) ;; *) continue ;; esac
+      proc=$(sed -n 's/.*users:(("\([^"]*\)".*/\1/p' <<< "$users")
+      [ "$proc" != docker-proxy ] || continue # a published container port: read from Docker below
+      fail "port $port is already in use by ${proc:-another program}"
+      found=1
+    done < <(ss -Hltnp 2> /dev/null | awk '{print $4, $NF}')
+  else
+    warn "ss is missing: listening ports not checked (sudo apt-get install -y iproute2)"
+  fi
+  if have docker; then
+    while IFS='|' read -r name ports; do
+      [ -n "$name" ] && [ "$name" != "$CONTAINER" ] || continue
+      for port in 30333 9944 9615; do
+        if [[ ",$ports" == *":$port->"* ]]; then
+          fail "port $port is published by the container $name"
+          found=1
+        fi
+      done
+    done < <(docker ps --format '{{.Names}}|{{.Ports}}' 2> /dev/null)
+  fi
+  if [ "$found" = 1 ]; then
+    trace=$(addon_trace)
+    if [ -n "$trace" ]; then
+      fail "this looks like the 'Flop Validator' add-on of an EasyNode VPS ($trace): it uses the same ports"
+      fix "tell the user: the FLOP add-on of the VPS holds these ports; this tool never stops or removes other software; use a clean machine (a VPS ordered without the FLOP add-on)"
+    else
+      fix "tell the user which program holds the port (sudo ss -ltnp shows it); this tool never stops or removes other software; use a clean machine where ports 30333, 9944 and 9615 are free"
+    fi
+    return 1
+  fi
+  ok "ports 30333, 9944 and 9615 are free (or held by $CONTAINER)"
+}
+
+check_exposed() {
+  local open
+  have ss || return 0
+  open=$(ss -Hltn 2> /dev/null | awk '{print $4}' | grep -vE '^(127\.|\[::1\]|::1)' | sed 's/.*://' | sort -un)
+  [ -n "$open" ] || return 0
+  info "TCP ports listening on public interfaces: $(tr '\n' ' ' <<< "$open" | sed 's/ $//')"
+  if grep -qvxE '22|30333' <<< "$open"; then
+    warn "ports other than 22 (SSH) and 30333 (P2P) are open: keep 9944, 9615 and 7000 private"
+  fi
+}
+
+check_ufw() {
+  have ufw || return 0
+  if ufw status 2> /dev/null | grep -q '^Status: active'; then
+    info "ufw is active: install allows 30333/tcp in it"
+  fi
+}
+
+# Freshness: a FLOP Testnet release newer than the one pinned here means this repository is out of date
+check_release() {
+  local json latest t
+  if ! t=$(net_time 15 5); then
+    out_of_time "read FLOP's releases"
+    return 3
+  fi
+  if ! json=$(curl -fsS --max-time "$t" -H 'Accept: application/vnd.github+json' "$RELEASE_API" 2> /dev/null) ||
+    ! latest=$(jq -r '[.[] | select(.draft | not) | select(.tag_name | startswith("testnet/"))]
+        | sort_by(.published_at) | last | .tag_name // empty' <<< "$json" 2> /dev/null) || [ -z "$latest" ]; then
+    warn "cannot read FLOP's releases on GitHub: freshness not checked (the genesis check still guards the network identity)"
+    return 0
+  fi
+  if [ "$latest" = "$RELEASE_TAG" ]; then
+    ok "FLOP's latest Testnet release is $RELEASE_TAG, the one pinned here"
+  else
+    fail "FLOP published a newer Testnet release ($latest); this repository pins $RELEASE_TAG: it is out of date"
+    fix "update this repository (git fetch --tags, then check out its newest tag), or follow FLOP's prep kit directly: $PREP_KIT"
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# JSON-RPC, read-only methods. rpc URL METHOD PARAMS: the result (a string as is, else compact JSON);
+# code 1 when the node cannot be reached, 2 on an RPC error or an empty result, 3 when this run has no time left
+
+rpc() {
+  local body out t rc=0
+  t=$(net_time 15 3) || return 3
+  body=$(jq -cn --arg m "$2" --argjson p "$3" '{jsonrpc: "2.0", id: 1, method: $m, params: $p}') || return 2
+  out=$(curl --fail --silent --show-error --max-time "$t" -H 'Content-Type: application/json' --data "$body" "$1" 2> /dev/null) ||
+    rc=$?
+  if [ "$rc" = 28 ] && [ "$t" -lt 15 ]; then return 3; fi # cut by this run's time limit, not by the node
+  [ "$rc" = 0 ] || return 1
+  jq -er 'if (.error != null) or (.result == null) then error("rpc")
+    elif (.result | type) == "string" then .result else (.result | tojson) end' <<< "$out" 2> /dev/null || return 2
+}
+is_hash() { [[ $1 =~ ^0x[0-9a-f]{64}$ ]]; }
+finalized_height() {
+  local head header num
+  head=$(rpc "$1" chain_getFinalizedHead '[]') || return $?
+  is_hash "$head" || return 2
+  header=$(rpc "$1" chain_getHeader "[\"$head\"]") || return $?
+  num=$(jq -r '.number // empty' <<< "$header" 2> /dev/null)
+  [[ $num =~ ^0x[0-9a-fA-F]+$ ]] || return 2
+  printf '%d\n' "$num"
+}
+
+# check_reference_genesis [quiet]: 0 pinned genesis, 1 another genesis (printed), 3 no time left, 4 not answering
+check_reference_genesis() {
+  local g rc=0
+  g=$(rpc "$REFERENCE_RPC" chain_getBlockHash '[0]') || rc=$?
+  if [ "$rc" = 3 ]; then
+    return 3
+  elif [ "$rc" != 0 ]; then
+    return 4
+  elif [ "$g" != "$GENESIS" ]; then
+    fail "FLOP's public RPC ($REFERENCE_RPC) reports a genesis other than the one pinned here: network identity changed, this repository is out of date"
+    fix "do not start or post anything; follow FLOP's prep kit directly ($PREP_KIT) and update this repository"
+    return 1
+  fi
+  [ "${1:-}" = quiet ] || ok "FLOP's public RPC reports the pinned genesis ${GENESIS:0:18}..."
+}
+
+# observe: one observation of FLOP's RPC replica guide, into O_*. Codes: 0 done; 1 failed (printed); 3 not yet
+# (local RPC not answering, syncing, no peers, or far behind the reference)
+observe() {
+  local g health syncing peers local_h ref_h common lh rh peer rc=0
+  g=$(rpc "$LOCAL_RPC" chain_getBlockHash '[0]') || rc=$?
+  if [ "$rc" = 3 ]; then
+    O_WHY="not enough time left in this run for the next observation"
+    return 3
+  elif [ "$rc" = 1 ]; then
+    O_WHY="the node's RPC on 127.0.0.1:9944 is not answering yet"
+    return 3
+  elif [ "$rc" != 0 ]; then
+    fail "the node's RPC returned an error for chain_getBlockHash [0]"
+    return 1
+  elif [ "$g" != "$GENESIS" ]; then
+    fail "the node's genesis is not the pinned one: wrong chain spec or wrong data volume"
+    fix "sudo ./flop-validator stop, then report it; do not delete the volume before you read FLOP's prep kit"
+    return 1
+  fi
+  rc=0
+  check_reference_genesis quiet || rc=$?
+  if [ "$rc" = 3 ]; then
+    O_WHY="not enough time left in this run for the next observation"
+    return 3
+  elif [ "$rc" = 4 ]; then
+    fail "FLOP's public RPC ($REFERENCE_RPC) is not answering"
+    fix "run the same command again in a few minutes"
+  fi
+  [ "$rc" = 0 ] || return 1
+  rc=0
+  health=$(rpc "$LOCAL_RPC" system_health '[]') || rc=$?
+  if [ "$rc" = 3 ]; then
+    O_WHY="not enough time left in this run for the next observation"
+    return 3
+  elif [ "$rc" != 0 ]; then
+    fail "the node's RPC returned an error for system_health"
+    return 1
+  fi
+  syncing=$(jq -r '.isSyncing' <<< "$health")
+  peers=$(jq -r '.peers' <<< "$health")
+  [[ $peers =~ ^[0-9]+$ ]] || peers=0
+  if [ "$syncing" != false ] || [ "$peers" -lt 1 ]; then
+    O_WHY="the node is syncing (isSyncing: $syncing, peers: $peers)"
+    return 3
+  fi
+  rc=0
+  local_h=$(finalized_height "$LOCAL_RPC") || rc=$?
+  if [ "$rc" = 0 ]; then ref_h=$(finalized_height "$REFERENCE_RPC") || rc=$?; fi
+  if [ "$rc" = 3 ]; then
+    O_WHY="not enough time left in this run for the next observation"
+    return 3
+  elif [ "$rc" != 0 ]; then
+    fail "cannot read the finalized head of the node or of FLOP's public RPC"
+    return 1
+  fi
+  if [ $((ref_h - local_h)) -gt "$MAX_LAG" ]; then
+    O_WHY="the node is catching up (finalized $local_h, FLOP's public RPC $ref_h)"
+    return 3
+  fi
+  common=$local_h
+  [ "$ref_h" -ge "$common" ] || common=$ref_h
+  rc=0
+  lh=$(rpc "$LOCAL_RPC" chain_getBlockHash "[$common]") || rc=$?
+  if [ "$rc" = 0 ]; then rh=$(rpc "$REFERENCE_RPC" chain_getBlockHash "[$common]") || rc=$?; fi
+  peer=''
+  if [ "$rc" = 0 ]; then peer=$(rpc "$LOCAL_RPC" system_localPeerId '[]') || rc=$?; fi
+  if [ "$rc" = 3 ]; then
+    O_WHY="not enough time left in this run for the next observation"
+    return 3
+  fi
+  if ! is_hash "$lh" || ! is_hash "$rh"; then
+    fail "no block hash for block $common from the node or from FLOP's public RPC"
+    return 1
+  fi
+  if [ "$lh" != "$rh" ]; then
+    fail "block $common: the node has ${lh:0:18}..., FLOP's public RPC has ${rh:0:18}...: the node is on another chain"
+    fix "sudo ./flop-validator stop, then post the two hashes on your application; do not delete the volume to retry"
+    return 1
+  fi
+  if ! [[ $peer =~ ^[1-9A-HJ-NP-Za-km-z]{20,80}$ ]]; then
+    fail "cannot read the node's Peer ID"
+    return 1
+  fi
+  O_UTC=$(utc) O_LOCAL=$local_h O_REF=$ref_h O_COMMON=$common O_HASH=$lh O_PEERS=$peers O_PEER=$peer
+}
+save_observation() {
+  jq -n --arg utc "$O_UTC" --argjson local "$O_LOCAL" --argjson ref "$O_REF" --argjson common "$O_COMMON" \
+    --arg hash "$O_HASH" --argjson peers "$O_PEERS" --arg peer "$O_PEER" \
+    '{utc: $utc, local_finalized: $local, reference_finalized: $ref, common_height: $common, hash: $hash,
+      is_syncing: false, peers: $peers, peer_id: $peer}' > "$CHECK/$1.json"
+}
+obs() { jq -r ".$2" "$CHECK/$1.json" 2> /dev/null; }
+
+# ---------------------------------------------------------------------------------------------------------------
+# Long steps (apt-get, docker pull) run in a transient systemd unit, so that a cut agent or SSH session never leaves
+# them half done; each command returns within --max-wait seconds and the next run finds the unit again.
+# long_run NAME COMMAND...: 0 done, 1 failed (log printed), 3 still running
+
+long_wait() { # long_wait UNIT RCFILE: until the unit ends or the deadline
+  while systemctl is-active --quiet "$1" && [ ! -f "$2" ]; do
+    if [ "$(remaining)" -le 0 ]; then return 3; fi
+    sleep 2
+  done
+}
+long_result() { # long_result NAME RCFILE LOG
+  local rc
+  rc=$(cat "$2")
+  mv -f "$2" "$2.last"
+  if [ "$rc" = 0 ]; then
+    ok "$1: done"
+    return 0
+  fi
+  fail "$1 failed (code $rc); its log ($3) ends with:"
+  tail -n 20 "$3" | sed 's/^/  | /'
+  fix "read the log, fix the cause, then run the same command again (it starts $1 again)"
+  return 1
+}
+long_run() {
+  local name=$1 unit rcfile log out
+  shift
+  unit=flop-validator-$name.service rcfile=$RUN/$name.rc log=$RUN/$name.log
+  if ! uses_systemd; then # no systemd as PID 1 (a container): in the foreground
+    info "$name: running in the foreground (no systemd), log in $log"
+    printf '\n== %s %s\n' "$(utc)" "$*" >> "$log"
+    if env DEBIAN_FRONTEND=noninteractive "$@" >> "$log" 2>&1; then echo 0 > "$rcfile"; else echo $? > "$rcfile"; fi
+    long_result "$name" "$rcfile" "$log"
+    return
+  fi
+  if systemctl is-active --quiet "$unit"; then
+    info "$name: already running in $unit, waiting for it"
+  elif [ -f "$rcfile" ]; then
+    long_result "$name" "$rcfile" "$log"
+    return
+  else
+    printf '\n== %s %s\n' "$(utc)" "$*" >> "$log"
+    # shellcheck disable=SC2016 # expanded by the unit's own bash
+    if ! out=$(systemd-run --unit="$unit" --collect --quiet --setenv=DEBIAN_FRONTEND=noninteractive \
+      /bin/bash -c 'rc=0; "${@:3}" >> "$1" 2>&1 || rc=$?; echo "$rc" > "$2.tmp" && mv "$2.tmp" "$2"' \
+      flop-validator-run "$log" "$rcfile" "$@" 2>&1); then
+      fail "cannot start $unit (systemd-run): $out"
+      return 1
+    fi
+    info "$name: started in $unit (log: $log)"
+  fi
+  if ! long_wait "$unit" "$rcfile"; then
+    waiting "$name is still running in $unit: run the same command again"
+    return 3
+  fi
+  if [ ! -f "$rcfile" ]; then
+    fail "$unit ended without a result"
+    tail -n 20 "$log" | sed 's/^/  | /'
+    fix "run the same command again; if it fails again, read $log"
+    return 1
+  fi
+  long_result "$name" "$rcfile" "$log"
+}
+long_forget() { rm -f "$RUN/$1.rc"; } # the goal is met: an old result must not stand for a future run
+
+# ---------------------------------------------------------------------------------------------------------------
+# Commands
+
+cmd_preflight() {
+  local rc=0 later=0
+  require_root preflight || return 1
+  load_options
+  check_arch
+  check_os
+  check_docker
+  check_resources
+  check_tailscale
+  resolve_ip || true
+  check_ports || true
+  check_exposed
+  check_ufw
+  check_release || rc=$?
+  [ "$rc" != 3 ] || later=1
+  rc=0
+  check_reference_genesis || rc=$?
+  [ "$rc" != 3 ] || later=1
+  [ "$rc" != 4 ] || warn "FLOP's public RPC ($REFERENCE_RPC) is not answering: genesis not compared yet"
+  uses_systemd || info "no systemd as PID 1: long steps will run in the foreground"
+  if [ "$FAILED" = 1 ]; then
+    fix "fix each FAIL above, then run: sudo ./flop-validator preflight"
+    return 1
+  fi
+  [ "$later" = 0 ] || return 3
+  ok "preflight passed"
+  next "sudo ./flop-validator install"
+}
+
+install_docker_repo() {
+  local id codename key tmp fpr rc=0
+  id=$(os_field ID)
+  codename=$(os_field UBUNTU_CODENAME)
+  [ -n "$codename" ] || codename=$(os_field VERSION_CODENAME)
+  key=$ROOTFS/etc/apt/keyrings/docker.asc
+  tmp=$RUN/docker.asc
+  download "https://download.docker.com/linux/$id/gpg" "$tmp" 60 10 || rc=$?
+  [ "$rc" != 3 ] || return 3
+  if [ "$rc" != 0 ]; then
+    fail "cannot download Docker's apt signing key"
+    fix "check the machine's internet access, then run the same command again"
+    return 1
+  fi
+  fpr=$(gpg --show-keys --with-colons "$tmp" 2> /dev/null | awk -F: '$1 == "fpr" {print $10; exit}')
+  if [ "$fpr" != "$DOCKER_KEY_FPR" ]; then
+    rm -f "$tmp"
+    fail "Docker's apt signing key does not have the expected fingerprint ($DOCKER_KEY_FPR): not installed"
+    fix "install Docker Engine $MIN_DOCKER+ by hand from https://docs.docker.com/engine/install/, then run the same command again"
+    return 1
+  fi
+  install -m 0755 -d "$ROOTFS/etc/apt/keyrings"
+  install -m 0644 "$tmp" "$key"
+  rm -f "$tmp"
+  printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/%s %s stable\n' \
+    "$(dpkg --print-architecture)" "$id" "$codename" > "$ROOTFS/etc/apt/sources.list.d/docker.list"
+  ok "Docker's apt repository added (signing key fingerprint checked)"
+}
+
+cmd_install() {
+  local pkg need=() rc v
+  prepare install || return $?
+  check_arch
+  check_os
+  [ "$FAILED" = 0 ] || return 1
+  for pkg in "${PACKAGES[@]}"; do dpkg -s "$pkg" > /dev/null 2>&1 || need+=("$pkg"); done
+  if ! have docker && ! have gpg; then need+=(gpg); fi # to check the fingerprint of Docker's signing key
+  if [ "${#need[@]}" -gt 0 ]; then
+    # shellcheck disable=SC2016 # expanded by that bash
+    long_run packages bash -c 'apt-get -o DPkg::Lock::Timeout=600 update -q &&
+      apt-get -o DPkg::Lock::Timeout=600 install -y -q "$@"' apt "${need[@]}" || return $?
+  fi
+  long_forget packages
+  for pkg in "${PACKAGES[@]}"; do
+    dpkg -s "$pkg" > /dev/null 2>&1 || {
+      fail "package $pkg is still missing"
+      return 1
+    }
+  done
+  ok "packages: ${PACKAGES[*]}"
+
+  if have docker; then
+    v=$(docker_client_version)
+    if [ -n "$v" ] && [ "$(major "$v")" -lt "$MIN_DOCKER" ] 2> /dev/null; then
+      docker_too_old "$v"
+      return 1
+    fi
+  else
+    [ -f "$ROOTFS/etc/apt/sources.list.d/docker.list" ] && [ -f "$ROOTFS/etc/apt/keyrings/docker.asc" ] ||
+      install_docker_repo || return $?
+    long_run docker-engine bash -c 'apt-get -o DPkg::Lock::Timeout=600 update -q &&
+      apt-get -o DPkg::Lock::Timeout=600 install -y -q docker-ce docker-ce-cli containerd.io docker-compose-plugin' ||
+      return $?
+  fi
+  long_forget docker-engine
+  v=$(docker_client_version)
+  if [ -z "$v" ] || [ "$(major "$v")" -lt "$MIN_DOCKER" ] 2> /dev/null; then
+    fail "Docker Engine $MIN_DOCKER+ is not installed (found: ${v:-none})"
+    fix "read $RUN/docker-engine.log, then run the same command again"
+    return 1
+  fi
+  ok "Docker $v"
+  if uses_systemd; then
+    systemctl is-active --quiet docker || systemctl enable --now docker > /dev/null 2>&1 || {
+      fail "cannot start the Docker service"
+      fix "sudo systemctl status docker"
+      return 1
+    }
+    ok "Docker service running"
+  else
+    warn "no systemd: start the Docker daemon yourself before: sudo ./flop-validator start"
+  fi
+  if have ufw && ufw status 2> /dev/null | grep -q '^Status: active'; then
+    rc=0
+    ufw allow 30333/tcp > /dev/null 2>&1 || rc=$?
+    if [ "$rc" = 0 ]; then ok "ufw: 30333/tcp allowed"; else warn "ufw: cannot allow 30333/tcp (sudo ufw allow 30333/tcp)"; fi
+  fi
+  ok "install done"
+  next "sudo ./flop-validator start"
+}
+
+# The arguments of FLOP's prep kit section 3 docker run, flag for flag; only the IPv4 and the spec path vary
+node_args() {
+  NODE_ARGS=(--chain /spec/chain.raw.json --base-path /data --listen-addr /ip4/0.0.0.0/tcp/30333
+    --public-addr "/ip4/$OPT_IP/tcp/30333"
+    --rpc-port 9944 --rpc-external --rpc-methods safe
+    --no-prometheus --no-telemetry --no-mdns --state-pruning archive --blocks-pruning archive)
+  RUN_ARGS=(-d --name "$CONTAINER" --restart unless-stopped --entrypoint zkv-relay
+    -v "$VOLUME:/data" -v "$SPEC:/spec/chain.raw.json:ro"
+    -p 127.0.0.1:9944:9944 -p 0.0.0.0:30333:30333 "$IMAGE_REF"
+    "${NODE_ARGS[@]}")
+}
+
+# container_info: C_STATUS, C_IMAGE, C_ARGS of flop-testnet-observer; 1 when there is none
+container_info() {
+  local out
+  out=$(docker inspect --format '{{.State.Status}}|{{.Config.Image}}|{{json .Args}}' "$CONTAINER" 2> /dev/null) || return 1
+  [ -n "$out" ] || return 1
+  C_STATUS=${out%%|*}
+  out=${out#*|}
+  C_IMAGE=${out%%|*}
+  C_ARGS=$(jq -c . <<< "${out#*|}" 2> /dev/null)
+}
+
+# The RPC stays on the host's loopback: anything else is removed at once
+check_rpc_loopback() {
+  local out
+  out=$(docker port "$CONTAINER" 9944/tcp 2> /dev/null)
+  if [ "$out" = 127.0.0.1:9944 ]; then
+    ok "node RPC published on 127.0.0.1:9944 only"
+    return 0
+  fi
+  docker rm -f "$CONTAINER" > /dev/null 2>&1 || true
+  fail "the node's RPC is published on '${out//$'\n'/ }', not only on 127.0.0.1:9944: container removed (volume kept)"
+  fix "check Docker's settings (no extra port mapping), then run: sudo ./flop-validator start"
+  return 1
+}
+
+spec_ok() { [ -f "$SPEC" ] && [ "$(sha256 "$SPEC")" = "$SPEC_SHA256" ]; }
+fetch_spec() {
+  local tmp=$RUN/spec.download sum rc=0
+  if spec_ok; then
+    ok "chain spec $SPEC: SHA-256 matches the pin"
+    return 0
+  fi
+  rm -f "$tmp" "$tmp.sha256"
+  download "$SPEC_URL" "$tmp" 300 30 || rc=$?
+  [ "$rc" != 0 ] || download "$SPEC_URL.sha256" "$tmp.sha256" 60 5 || rc=$?
+  if [ "$rc" != 0 ]; then rm -f "$tmp" "$tmp.sha256"; fi
+  [ "$rc" != 3 ] || return 3
+  if [ "$rc" != 0 ]; then
+    fail "cannot download the chain spec from FLOP's release ($SPEC_URL)"
+    fix "check the machine's internet access, then run the same command again"
+    return 1
+  fi
+  sum=$(sha256 "$tmp")
+  if [ "$sum" != "$SPEC_SHA256" ]; then
+    rm -f "$tmp" "$tmp.sha256"
+    fail "the downloaded chain spec does not have the pinned SHA-256 (${SPEC_SHA256:0:16}...): not used, nothing started"
+    fix "do not start a node with it; check FLOP's release page and its prep kit ($PREP_KIT)"
+    return 1
+  fi
+  if [ "$(awk 'NR == 1 {print $1}' "$tmp.sha256")" != "$SPEC_SHA256" ]; then
+    rm -f "$tmp" "$tmp.sha256"
+    fail "the release's $SPEC_NAME.sha256 file does not match the pinned SHA-256: the release changed, nothing started"
+    fix "this repository is out of date: follow FLOP's prep kit directly ($PREP_KIT)"
+    return 1
+  fi
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$SPEC"
+  rm -f "$tmp.sha256"
+  ok "chain spec downloaded; SHA-256 matches the pin and the release's .sha256 file"
+}
+
+image_ok() {
+  docker image inspect --format '{{json .RepoDigests}}' "$IMAGE_REF" 2> /dev/null |
+    grep -qF "\"${IMAGE%:*}@sha256:${IMAGE_DIGEST_GROUPS// /}\""
+}
+
+reset_check() {
+  rm -rf "$CHECK"
+  mkdir -p "$CHECK"
+}
+
+cmd_start() {
+  local v rc want_args
+  prepare start || return $?
+  resolve_ip || return 1
+  save_options_ip
+  rc=0
+  check_release || rc=$?
+  [ "$rc" = 0 ] || return "$rc"
+  check_reference_genesis || rc=$?
+  [ "$rc" != 1 ] && [ "$rc" != 3 ] || return "$rc"
+  [ "$rc" != 4 ] || warn "FLOP's public RPC is not answering: genesis compared later, by check"
+  if ! have docker; then
+    fail "Docker is not installed"
+    fix "sudo ./flop-validator install"
+    return 1
+  fi
+  v=$(docker_server_version)
+  if [ -z "$v" ]; then
+    fail "the Docker daemon is not answering"
+    fix "sudo systemctl start docker, then run the same command again"
+    return 1
+  elif [ "$(major "$v")" -lt "$MIN_DOCKER" ] 2> /dev/null; then
+    docker_too_old "$v"
+    return 1
+  fi
+  check_ports || return 1
+  fetch_spec || return $?
+  if image_ok; then
+    long_forget image-pull
+    ok "node image $IMAGE present, digest pinned"
+  else
+    long_run image-pull docker pull "$IMAGE_REF" || return $?
+    long_forget image-pull
+    image_ok || {
+      fail "the node image is not present with the pinned digest after docker pull"
+      fix "read $RUN/image-pull.log, then run the same command again"
+      return 1
+    }
+    ok "node image pulled by its pinned digest"
+  fi
+  node_args
+  want_args=$(printf '%s\n' "${NODE_ARGS[@]}" | jq -R . | jq -sc .)
+  if container_info; then
+    if [ "$C_IMAGE" != "$IMAGE_REF" ] || [ "$C_ARGS" != "$want_args" ]; then
+      fail "a container $CONTAINER exists with another image or other arguments (another IPv4, or an older version)"
+      fix "sudo ./flop-validator stop (the volume $VOLUME is kept), then run the same command again"
+      return 1
+    fi
+    if [ "$C_STATUS" = running ]; then
+      ok "$CONTAINER already running with the pinned image and arguments: nothing to do"
+    else
+      docker start "$CONTAINER" > /dev/null || {
+        fail "cannot start the existing container $CONTAINER"
+        docker logs --tail 20 "$CONTAINER" 2>&1 | sed 's/^/  | /'
+        return 1
+      }
+      reset_check
+      ok "$CONTAINER started again (volume $VOLUME kept)"
+    fi
+  else
+    if ! docker run "${RUN_ARGS[@]}" > /dev/null; then
+      fail "docker run failed"
+      fix "read the error above, then run the same command again"
+      return 1
+    fi
+    reset_check
+    ok "$CONTAINER started: keyless observer, P2P on 0.0.0.0:30333, public address /ip4/$OPT_IP/tcp/30333"
+  fi
+  check_rpc_loopback || return 1
+  next "sudo ./flop-validator check (run it again while it exits 3)"
+}
+# The IPv4 used by start is kept, even when it was detected
+save_options_ip() {
+  SET_KEYS+=(public_ip)
+  save_options
+}
+
+cmd_check() {
+  local phase rc due t1 restarted prev
+  prepare check || return $?
+  if ! container_info; then
+    fail "the node is not started"
+    fix "sudo ./flop-validator start"
+    return 1
+  fi
+  if [ "$C_IMAGE" != "$IMAGE_REF" ]; then
+    fail "$CONTAINER runs another image than the pinned one"
+    fix "sudo ./flop-validator stop, then sudo ./flop-validator start"
+    return 1
+  fi
+  if [ "$C_STATUS" != running ]; then
+    fail "$CONTAINER is $C_STATUS; its last log lines:"
+    docker logs --tail 20 "$CONTAINER" 2>&1 | sed 's/^/  | /'
+    fix "sudo ./flop-validator start"
+    return 1
+  fi
+  check_rpc_loopback || return 1
+  while :; do
+    phase=$(cat "$CHECK/phase" 2> /dev/null || echo sync)
+    case $phase in
+      sync | wait | resync)
+        if [ "$phase" = wait ]; then
+          t1=$(cat "$CHECK/t1")
+          due=$((t1 + WAIT_BETWEEN))
+          if [ "$(now)" -lt "$due" ]; then
+            if [ "$due" -le "$DEADLINE" ]; then
+              sleep $((due - $(now)))
+              continue
+            fi
+            waiting "observation 2 is due ${WAIT_BETWEEN} s after observation 1, in $((due - $(now))) s"
+            return 3
+          fi
+        fi
+        rc=0
+        O_WHY=''
+        observe || rc=$?
+        [ "$rc" != 1 ] || return 1
+        restarted=$(cat "$CHECK/restarted-at" 2> /dev/null || echo 0)
+        if [ "$rc" = 0 ] && [ "$phase" != sync ]; then
+          prev=obs1
+          [ "$phase" = wait ] || prev=obs2
+          if [ "$O_PEER" != "$(cat "$CHECK/peer-before")" ]; then
+            fail "the Peer ID changed (before: $(cat "$CHECK/peer-before"), now: $O_PEER): the node lost its identity"
+            fix "the data volume $VOLUME must be kept across restarts; post this on your application and do not delete the volume"
+            return 1
+          fi
+          if [ "$O_LOCAL" -le "$(obs "$prev" local_finalized)" ] || [ "$O_COMMON" -le "$(obs "$prev" common_height)" ]; then
+            if [ "$phase" = wait ] || [ $(($(now) - restarted)) -ge "$STALL_LIMIT" ]; then
+              fail "finality is not advancing (finalized $(obs "$prev" local_finalized) then $O_LOCAL)"
+              fix "wait for FLOP's Testnet to finalize again (see the Testnet status page), then run the same command again"
+              return 1
+            fi
+            rc=3
+            O_WHY="finality has not advanced past observation 2 yet"
+          fi
+        fi
+        if [ "$rc" = 3 ] && [ "$phase" = resync ] && [ $(($(now) - restarted)) -ge "$STALL_LIMIT" ]; then
+          fail "$O_WHY, $STALL_LIMIT s after the restart"
+          docker logs --tail 20 "$CONTAINER" 2>&1 | sed 's/^/  | /'
+          fix "post this on your application; do not delete the volume $VOLUME"
+          return 1
+        fi
+        if [ "$rc" = 3 ]; then
+          if [ "$(remaining)" -le 5 ]; then
+            waiting "$O_WHY: run the same command again"
+            return 3
+          fi
+          sleep 5
+          continue
+        fi
+        case $phase in
+          sync)
+            save_observation obs1
+            printf '%s\n' "$O_PEER" > "$CHECK/peer-before"
+            now > "$CHECK/t1"
+            echo wait > "$CHECK/phase"
+            ok "observation 1: finalized $O_LOCAL (reference $O_REF), block $O_COMMON hashes match, peers $O_PEERS"
+            ;;
+          wait)
+            save_observation obs2
+            echo restart > "$CHECK/phase"
+            ok "observation 2: finalized $O_LOCAL (reference $O_REF), block $O_COMMON hashes match, Peer ID unchanged"
+            ;;
+          resync)
+            save_observation obs3
+            echo 'done' > "$CHECK/phase"
+            ok "observation 3 after restart: finalized $O_LOCAL (reference $O_REF), block $O_COMMON hashes match, Peer ID unchanged"
+            ;;
+        esac
+        ;;
+      restart)
+        info "restarting $CONTAINER with the same volume (docker restart)"
+        if ! docker restart "$CONTAINER" > /dev/null; then
+          fail "docker restart $CONTAINER failed"
+          return 1
+        fi
+        now > "$CHECK/restarted-at"
+        echo resync > "$CHECK/phase"
+        ;;
+      done)
+        write_receipt
+        ok "host check complete: synced, hashes match FLOP's public RPC, restart survived, Peer ID unchanged"
+        info "receipt: $STATE/receipt.md (and receipt.json)"
+        if [ "${OPT_REACH:-pending}" = pending ]; then
+          next "test TCP 30333 from another network: nc -vz $OPT_IP 30333; then: sudo ./flop-validator receipt --reachability ok|failed --reachability-detail '<what you ran, from where>'"
+        else
+          next "post the receipt (sudo ./flop-validator receipt) on your FLOP operator application: $APPLICATION_FORM"
+        fi
+        return 0
+        ;;
+      *)
+        fail "unknown check state '$phase'"
+        fix "sudo rm -r $CHECK, then run the same command again"
+        return 1
+        ;;
+    esac
+  done
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Receipt: the lines of the "Sync and restart evidence" field of FLOP's operator application form, public values only
+
+obs_line() { # obs_line NAME
+  if [ -f "$CHECK/$1.json" ]; then
+    printf '%s, local/reference finalized heights %s/%s, common height/hash %s/%s, readiness isSyncing=false peers=%s' \
+      "$(obs "$1" utc)" "$(obs "$1" local_finalized)" "$(obs "$1" reference_finalized)" \
+      "$(obs "$1" common_height)" "$(obs "$1" hash)" "$(obs "$1" peers)"
+  else
+    printf 'pending'
+  fi
+}
+host_capacity() {
+  local cores model mem_kb disk
+  cores=$(nproc 2> /dev/null || echo '?')
+  model=$(sed -n 's/^model name[[:space:]]*: //p' "$ROOTFS/proc/cpuinfo" 2> /dev/null | head -n 1 | tr -cd 'A-Za-z0-9 ._()@+-')
+  mem_kb=$(awk '/^MemTotal:/ {print $2}' "$ROOTFS/proc/meminfo" 2> /dev/null)
+  disk=$(df -Pk "$ROOTFS/var/lib/docker" 2> /dev/null | awk 'NR == 2 {printf "%d GB free of %d GB", $4 / 1048576, $2 / 1048576}')
+  printf '%s vCPU%s / %s GB RAM / %s / %s' "$cores" "${model:+ ($model)}" "$(((${mem_kb:-0} + 524288) / 1048576))" \
+    "${disk:-disk unknown}" "$(os_field PRETTY_NAME)"
+}
+write_receipt() {
+  local peer multiaddr stage tailscale reach after p1 p3 md=$STATE/receipt.md
+  peer=$(cat "$CHECK/peer-before" 2> /dev/null)
+  multiaddr=/ip4/$OPT_IP/tcp/30333${peer:+/p2p/$peer}
+  if [ -f "$CHECK/obs3.json" ]; then
+    stage='sync and restart evidence ready'
+  elif [ -f "$CHECK/obs1.json" ]; then
+    stage='synced; restart evidence pending'
+  else
+    stage='syncing a keyless node'
+  fi
+  if tailscale_found; then tailscale='no: Tailscale was found on this host'; else tailscale='confirmed, no Tailscale on this host'; fi
+  case ${OPT_REACH:-pending} in
+    ok) reach="ok${OPT_REACH_DETAIL:+ ($OPT_REACH_DETAIL)}" ;;
+    failed) reach="failed${OPT_REACH_DETAIL:+ ($OPT_REACH_DETAIL)}" ;;
+    *) reach='pending (not yet tested from another network)' ;;
+  esac
+  after=pending
+  if [ -f "$CHECK/obs3.json" ]; then
+    p1=$(obs obs1 peer_id)
+    p3=$(obs obs3 peer_id)
+    after="$(obs_line obs3); finality advancing (common heights $(obs obs1 common_height) < $(obs obs2 common_height) < $(obs obs3 common_height)); Peer ID before/after restart $p1/$p3 ($([ "$p1" = "$p3" ] && echo unchanged || echo CHANGED))"
+  fi
+  {
+    printf '# Receipt for FLOP operator application form (operator-application)\n\n'
+    printf 'Each block below goes into the form field named in its heading.\n\n'
+    printf '## Form fields "Team ID" (text) and "Existing application or introduction" (text, optional)\n\n'
+    printf 'Team ID: TO FILL\n'
+    printf 'Existing application or introduction: TO FILL, or leave empty for a first application\n\n'
+    printf '## Form lists "Network", "Requested role" and "Preparation stage"\n\n'
+    printf 'Network: testnet\n'
+    printf 'Requested role: validator candidate\n'
+    printf 'Preparation stage: %s\n\n' "$stage"
+    printf '## Form field "Sync and restart evidence" (paste these lines)\n\n'
+    printf 'Guide revision / exact node image digest: FLOP Testnet validator prep kit, section 3 (release %s) / %s\n' "$RELEASE_TAG" "$IMAGE_REF"
+    printf 'Chain spec SHA-256 / expected genesis: %s / %s\n' "$SPEC_SHA256" "$GENESIS"
+    printf 'Advertised public P2P multiaddress / Peer ID: %s / %s\n' "$multiaddr" "${peer:-pending}"
+    printf 'No Tailscale on this keyless host: %s\n' "$tailscale"
+    printf 'Observation 1: UTC, local/reference finalized heights, common height/hash, readiness: %s\n' "$(obs_line obs1)"
+    printf 'Observation 2: UTC, local/reference finalized heights, common height/hash, readiness: %s\n' "$(obs_line obs2)"
+    printf 'After restart: same observations, advancing finality, unchanged Peer ID: %s\n' "$after"
+    printf 'Same Compose project and volume retained: Compose not used (FLOP prep kit § 3 docker run); same container %s and volume %s retained\n' "$CONTAINER" "$VOLUME"
+    printf 'Public SS58 address (if already prepared; not needed for keyless sync): not prepared (keyless host check)\n'
+    printf 'Reachability (nc -vz %s 30333 from another network): %s\n\n' "$OPT_IP" "$reach"
+    printf '## Form field "Planned capacity and host" (paste these lines)\n\n'
+    printf 'Requested validator seats / existing FLOP seats: TO FILL\n'
+    printf 'RPC nodes offered (active / standby): TO FILL\n'
+    printf 'Provider / region: %s / %s\n' "${OPT_PROVIDER:-TO FILL}" "${OPT_REGION:-TO FILL}"
+    printf 'CPU / RAM / SSD capacity / OS: %s\n' "$(host_capacity)"
+    printf 'Public host label or P2P address (if prepared): %s\n\n' "$multiaddr"
+    printf '## Form checkboxes "Before submitting" (all three are required: read each one in the form and tick it)\n\n'
+    printf -- '- [ ] one application per team and network, evidence kept in one thread\n'
+    printf -- '- [ ] only public information, nothing confidential\n'
+    printf -- '- [ ] applying and syncing grant no validator activation, funding, reward or Testnet seat\n'
+  } > "$md.tmp" && mv -f "$md.tmp" "$md"
+  jq -n --arg stage "$stage" --arg release "$RELEASE_TAG" --arg image "$IMAGE_REF" --arg spec "$SPEC_SHA256" \
+    --arg genesis "$GENESIS" --arg multiaddr "$multiaddr" --arg peer "$peer" --arg tailscale "$tailscale" \
+    --arg ip "$OPT_IP" --arg reach "${OPT_REACH:-pending}" --arg reach_detail "$OPT_REACH_DETAIL" \
+    --arg provider "$OPT_PROVIDER" --arg region "$OPT_REGION" --arg capacity "$(host_capacity)" \
+    --arg container "$CONTAINER" --arg volume "$VOLUME" \
+    --argjson obs "$(for o in obs1 obs2 obs3; do if [ -f "$CHECK/$o.json" ]; then cat "$CHECK/$o.json"; else echo null; fi; done | jq -sc .)" \
+    '{team_id: "TO FILL", network: "testnet", role: "validator candidate", preparation_stage: $stage, release: $release,
+      image: $image, chain_spec_sha256: $spec, genesis: $genesis, public_ipv4: $ip, p2p_multiaddress: $multiaddr,
+      peer_id: $peer, tailscale: $tailscale, observation_1: $obs[0], observation_2: $obs[1], after_restart: $obs[2],
+      container: $container, volume: $volume, reachability: $reach, reachability_detail: $reach_detail,
+      provider: $provider, region: $region, capacity: $capacity}' > "$STATE/receipt.json.tmp" &&
+    mv -f "$STATE/receipt.json.tmp" "$STATE/receipt.json"
+}
+
+cmd_receipt() {
+  prepare receipt || return $?
+  if [ -z "$OPT_IP" ]; then
+    fail "no public IPv4 known yet"
+    fix "sudo ./flop-validator start --public-ip <IPv4> first"
+    return 1
+  fi
+  write_receipt
+  cat "$STATE/receipt.md"
+  printf '\n'
+  info "written to $STATE/receipt.md and $STATE/receipt.json"
+  [ -f "$CHECK/obs3.json" ] || warn "the host check is not complete: lines marked pending (sudo ./flop-validator check)"
+  [ "${OPT_REACH:-pending}" != pending ] || warn "reachability pending: from another network run nc -vz $OPT_IP 30333, then add --reachability ok|failed"
+  [ -n "$OPT_PROVIDER" ] || warn "provider and region: TO FILL (add --provider '<name>' --region '<region>')"
+  info "post it on your application ($APPLICATION_FORM); it holds public values only"
+}
+
+cmd_status() {
+  local phase h
+  require_root status || return 1
+  load_options
+  info "flop-validator $FLOP_VALIDATOR_VERSION, FLOP release $RELEASE_TAG, image $IMAGE"
+  info "public IPv4: ${OPT_IP:-unknown}; provider/region: ${OPT_PROVIDER:-unset}/${OPT_REGION:-unset}; reachability: ${OPT_REACH:-pending}"
+  if have docker && container_info; then
+    info "container $CONTAINER: $C_STATUS"
+    [ "$C_IMAGE" = "$IMAGE_REF" ] || warn "container image is not the pinned one"
+    if [ "$C_STATUS" = running ]; then
+      if h=$(finalized_height "$LOCAL_RPC"); then
+        info "node finalized height: $h; health: $(rpc "$LOCAL_RPC" system_health '[]')"
+      else
+        warn "the node's RPC is not answering yet"
+      fi
+    fi
+  else
+    info "container $CONTAINER: not created"
+  fi
+  phase=$(cat "$CHECK/phase" 2> /dev/null || echo 'not started')
+  info "host check: $phase"
+  [ ! -f "$STATE/receipt.md" ] || info "receipt: $STATE/receipt.md"
+}
+
+cmd_stop() {
+  prepare stop || return $?
+  if have docker && container_info; then
+    docker rm -f "$CONTAINER" > /dev/null || {
+      fail "docker rm -f $CONTAINER failed"
+      return 1
+    }
+    ok "$CONTAINER removed; the volume $VOLUME and the receipt are kept"
+  else
+    ok "$CONTAINER is not running: nothing to stop"
+  fi
+  info "FLOP's prep kit: delete the volume (docker volume rm $VOLUME) only once your validator join has synced"
+}
+
+cmd_setup() {
+  local rc step
+  for step in preflight install start check; do
+    printf '== %s\n' "$step"
+    rc=0
+    "cmd_$step" || rc=$?
+    [ "$rc" = 0 ] || return "$rc"
+  done
+}
+
+cmd_help() {
+  cat << EOF
+flop-validator $FLOP_VALIDATOR_VERSION: FLOP Testnet keyless host check (prep kit section 3), then the receipt to post.
+
+  sudo ./flop-validator setup [options]      preflight, install, start, check, in order; stops at the first failure
+  sudo ./flop-validator preflight [options]  read-only checks of this machine (OS, CPU, Docker, ports, IPv4, release)
+  sudo ./flop-validator install              packages and Docker Engine $MIN_DOCKER+ (Docker's apt repository)
+  sudo ./flop-validator start [options]      chain spec and image (pinned and checked), then the keyless observer
+  sudo ./flop-validator check [options]      observation 1, ${WAIT_BETWEEN} s, observation 2, restart, observation 3
+  sudo ./flop-validator status               container, height, host check stage
+  sudo ./flop-validator receipt [options]    write and print the receipt to post on your FLOP application
+  sudo ./flop-validator stop                 remove the observer container (docker rm -f); the volume is kept
+  ./flop-validator version
+  ./flop-validator help
+
+Options:
+  --public-ip IPV4             public IPv4 of this machine (detected when it is on an interface)
+  --provider TEXT              hosting provider, for the receipt
+  --region TEXT                region, for the receipt
+  --reachability ok|failed|pending   result of nc -vz <IPv4> 30333 run from another network
+  --reachability-detail TEXT   what was run, from where, when
+  --max-wait SECONDS           return within this time (default 90); exit code 3 means run it again
+
+Exit codes: 0 done, 1 failed (read the FIX: line), 2 wrong usage, 3 not finished: run the same command again.
+Output lines start with OK:, INFO:, WARN:, FAIL:, FIX:, WAIT: or NEXT:; the last line is RESULT: <command> <code>.
+State and receipt: /var/lib/flop-validator/. FLOP's prep kit, the authority: $PREP_KIT
+Guide: $REPO
+EOF
+}
+
+main() {
+  local cmd=${1:-help} rc=0
+  [ $# = 0 ] || shift
+  CMD=$cmd
+  case $cmd in
+    help | -h | --help)
+      cmd_help
+      return 0
+      ;;
+    version | --version)
+      printf 'flop-validator %s (FLOP release %s, image %s)\n' "$FLOP_VALIDATOR_VERSION" "$RELEASE_TAG" "$IMAGE"
+      return 0
+      ;;
+    preflight | install | start | check | status | receipt | stop | setup) ;;
+    *)
+      cmd_help >&2
+      usage_error "unknown command: $cmd"
+      ;;
+  esac
+  parse_args "$@"
+  DEADLINE=$(($(now) + MAX_WAIT)) # every command returns by then (exit code 3 when it is not finished)
+  "cmd_$cmd" || rc=$?
+  case $rc in
+    0) printf 'RESULT: %s 0 ok\n' "$cmd" ;;
+    3) printf 'RESULT: %s 3 retry\n' "$cmd" ;;
+    *)
+      rc=1
+      printf 'RESULT: %s 1 failed\n' "$cmd"
+      ;;
+  esac
+  return "$rc"
+}
+
+main "$@"

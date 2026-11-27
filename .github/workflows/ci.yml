@@ -1,0 +1,48 @@
+# Lint and test bench on fakes, then the apt path of `install` on three distributions. No node, no Docker daemon,
+# no FLOP image on GitHub Actions: nothing here syncs, mines or signs.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: apt-get update -qq && apt-get install -y -qq shellcheck jq
+      - name: Shellcheck
+        run: shellcheck -x flop-validator tests/test.sh tests/pins_online.sh
+      - name: Test bench (fakes only)
+        run: bash tests/test.sh ./flop-validator
+
+  install:
+    # The real apt path of `install` (packages, Docker's key fingerprint and repository, Docker Engine 28+), in a
+    # container without systemd: long steps run in the foreground. dockerd is not started and no node runs.
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12"]
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: install
+        run: bash ./flop-validator install --max-wait 900
+      - name: Docker Engine 28+ from Docker's repository, packages present
+        run: |
+          set -eu
+          v=$(docker --version | sed -n 's/^Docker version \([0-9]*\)\..*/\1/p')
+          echo "docker client major version: $v"
+          [ "$v" -ge 28 ]
+          dpkg -s ca-certificates curl jq netcat-openbsd util-linux docker-ce docker-ce-cli containerd.io > /dev/null
+          grep -q 'https://download.docker.com/linux/' /etc/apt/sources.list.d/docker.list
+          [ "$(stat -c %a /var/lib/flop-validator)" = 700 ]
+      - name: install again changes nothing
+        run: bash ./flop-validator install --max-wait 900
