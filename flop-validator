@@ -14,7 +14,7 @@
 set -uo pipefail
 umask 022
 
-readonly FLOP_VALIDATOR_VERSION=0.1.2
+readonly FLOP_VALIDATOR_VERSION=0.1.3
 readonly REPO=https://github.com/Syphiliis/flop-validator
 
 # Pinned inputs, from FLOP's release "FLOP Testnet v0.1.0-early.1" (https://github.com/flop-labs/network/releases)
@@ -47,6 +47,7 @@ readonly MAX_LAG=100      # finalized blocks behind the reference before the nod
 readonly STALL_LIMIT=900  # seconds after the restart before a finality that does not advance is a failure
 readonly STUCK_LIMIT=900  # seconds a syncing node may keep the same best block before it counts as stuck
 readonly CACHE_TTL=3600   # seconds a passed setup preflight and a read of FLOP's latest release are kept
+readonly REOPEN_WINDOW=600 # seconds after a restart during which a silent node RPC is read as its database reopening
 readonly MIN_FREE_GB=100
 
 # Tests only: a directory that stands for / (paths only; it never turns a check off)
@@ -56,7 +57,7 @@ readonly SPEC=$STATE/chain.raw.json
 readonly CHECK=$STATE/check
 readonly RUN=$STATE/run
 
-OPT_IP='' OPT_PROVIDER='' OPT_REGION='' OPT_REACH='' OPT_REACH_DETAIL='' MAX_WAIT=90
+OPT_IP='' OPT_PROVIDER='' OPT_REGION='' OPT_REACH='' OPT_REACH_DETAIL='' OPT_REACH_AT='' MAX_WAIT=90
 SET_KEYS=() FAILED=0 LOCKED=0 DEADLINE=0 CMD=flop-validator CACHE_WRITE=0
 O_UTC='' O_LOCAL='' O_REF='' O_COMMON='' O_HASH='' O_PEERS='' O_PEER='' O_WHY='' S_BEST='' S_TARGET='' S_FIN=''
 C_STATUS='' C_IMAGE='' C_ARGS='' NODE_ARGS=() RUN_ARGS=()
@@ -175,6 +176,7 @@ parse_args() {
           --reachability)
             case $2 in ok | failed | pending) ;; *) usage_error "--reachability is ok, failed or pending" ;; esac
             OPT_REACH=$2
+            OPT_REACH_AT=$(now) # a result holds until the observer's next (re)start
             SET_KEYS+=(reachability)
             ;;
           --reachability-detail)
@@ -205,19 +207,21 @@ load_options() {
   [ -n "$OPT_REGION" ] || OPT_REGION=$(opt_saved region)
   [ -n "$OPT_REACH" ] || OPT_REACH=$(opt_saved reachability)
   [ -n "$OPT_REACH_DETAIL" ] || OPT_REACH_DETAIL=$(opt_saved reachability_detail)
+  [ -n "$OPT_REACH_AT" ] || OPT_REACH_AT=$(opt_saved reachability_at)
 }
 save_options() {
   local key value tmp
   [ "${#SET_KEYS[@]}" -gt 0 ] || return 0
   tmp=$STATE/options.tmp
   : > "$tmp"
-  for key in public_ip provider region reachability reachability_detail; do
+  for key in public_ip provider region reachability reachability_detail reachability_at; do
     case $key in
       public_ip) value=$OPT_IP ;;
       provider) value=$OPT_PROVIDER ;;
       region) value=$OPT_REGION ;;
       reachability) value=$OPT_REACH ;;
       reachability_detail) value=$OPT_REACH_DETAIL ;;
+      reachability_at) value=$OPT_REACH_AT ;;
     esac
     [ -z "$value" ] || printf '%s=%s\n' "$key" "$value" >> "$tmp"
   done
@@ -531,6 +535,8 @@ check_reference_genesis() {
 }
 
 readonly REF_DOWN="FLOP's public RPC ($REFERENCE_RPC) is not answering or answered an error"
+# The reason of a WAIT when the time runs out: the reason found earlier in this run (node silent, syncing...) is kept
+readonly NO_TIME="not enough time left in this run for the next observation"
 
 # Sync progress, kept in $CHECK/progress (key=value): the best block, since when it is the best (epoch and UTC), and
 # a sample (block and epoch), renewed once it is a minute old, with the speed measured between two samples. Read as
@@ -550,14 +556,16 @@ sync_read() {
   [[ $S_TARGET =~ ^[0-9]+$ ]] || S_TARGET=''
   S_FIN=$(finalized_height "$LOCAL_RPC") || S_FIN=''
 }
-# sync_text PEERS [SPEED]: one line of progress; the speed is the last one measured over a minute or more
+# sync_text IS_SYNCING PEERS [SPEED]: one line of progress; the speed is the last one measured over a minute or more,
+# and "synced" once the node no longer syncs
 sync_text() {
-  local pct='?' speed=${2:-$(prog speed)}
+  local pct='?' speed=${3:-$(prog speed)}
   if [ -n "$S_BEST" ] && [ -n "$S_TARGET" ] && [ "$S_TARGET" -gt 0 ]; then
     pct=$(awk -v b="$S_BEST" -v t="$S_TARGET" 'BEGIN { printf "%.1f", 100 * b / t }')
   fi
-  printf 'best #%s of #%s (%s %%), finalized #%s, %s peers, %s blocks/s' "${S_BEST:-?}" "${S_TARGET:-?}" "$pct" \
-    "${S_FIN:-?}" "$1" "${speed:-?}"
+  if [ "$1" = false ]; then speed=synced; else speed="${speed:-?} blocks/s"; fi
+  printf 'best #%s of #%s (%s %%), finalized #%s, %s peers, %s' "${S_BEST:-?}" "${S_TARGET:-?}" "$pct" \
+    "${S_FIN:-?}" "$2" "$speed"
 }
 # sync_progress IS_SYNCING PEERS: the node is not synced yet. Code 3 with the progress in O_WHY; a best block that
 # stays the same STUCK_LIMIT seconds while syncing: one docker restart of the observer (the prep kit's command, same
@@ -565,7 +573,7 @@ sync_text() {
 sync_progress() {
   local t best since since_utc text restart_utc sb st speed
   sync_read
-  O_WHY="the node is syncing: $(sync_text "$2")"
+  O_WHY="the node is syncing: $(sync_text "$1" "$2")"
   [ -n "$S_BEST" ] || return 3
   t=$(now)
   best=$(prog best) since=$(prog since) since_utc=$(prog since_utc) sb=$(prog sample_best) st=$(prog sample_time)
@@ -580,7 +588,7 @@ sync_progress() {
     sb=$S_BEST st=$t
   fi
   prog_write "$best" "$since" "$since_utc" "$sb" "$st" "$speed"
-  text=$(sync_text "$2" "$speed")
+  text=$(sync_text "$1" "$2" "$speed")
   O_WHY="the node is syncing: $text"
   [ "$1" = true ] && [ $((t - since)) -ge "$STUCK_LIMIT" ] || return 3
   if [ ! -f "$CHECK/auto-restart" ]; then
@@ -606,10 +614,12 @@ observe() {
   local g health syncing peers local_h ref_h common lh rh peer rc=0
   g=$(rpc "$LOCAL_RPC" chain_getBlockHash '[0]') || rc=$?
   if [ "$rc" = 3 ]; then
-    O_WHY="not enough time left in this run for the next observation"
+    O_WHY=${O_WHY:-$NO_TIME}
     return 3
   elif [ "$rc" = 1 ]; then
     O_WHY="the node's RPC on 127.0.0.1:9944 is not answering yet"
+    [ $(($(now) - $(last_restart))) -ge "$REOPEN_WINDOW" ] ||
+      O_WHY="$O_WHY: the node is restarting, its database takes about 2 minutes to reopen"
     return 3
   elif [ "$rc" != 0 ]; then
     fail "the node's RPC returned an error for chain_getBlockHash [0]"
@@ -622,7 +632,7 @@ observe() {
   rc=0
   health=$(rpc "$LOCAL_RPC" system_health '[]') || rc=$?
   if [ "$rc" = 3 ]; then
-    O_WHY="not enough time left in this run for the next observation"
+    O_WHY=${O_WHY:-$NO_TIME}
     return 3
   elif [ "$rc" != 0 ]; then
     fail "the node's RPC returned an error for system_health"
@@ -638,7 +648,7 @@ observe() {
   rc=0
   check_reference_genesis quiet || rc=$?
   if [ "$rc" = 3 ]; then
-    O_WHY="not enough time left in this run for the next observation"
+    O_WHY=${O_WHY:-$NO_TIME}
     return 3
   elif [ "$rc" = 4 ]; then
     O_WHY=$REF_DOWN
@@ -648,7 +658,7 @@ observe() {
   rc=0
   local_h=$(finalized_height "$LOCAL_RPC") || rc=$?
   if [ "$rc" = 3 ]; then
-    O_WHY="not enough time left in this run for the next observation"
+    O_WHY=${O_WHY:-$NO_TIME}
     return 3
   elif [ "$rc" != 0 ]; then
     fail "cannot read the node's finalized head"
@@ -656,7 +666,7 @@ observe() {
   fi
   ref_h=$(finalized_height "$REFERENCE_RPC") || rc=$?
   if [ "$rc" = 3 ]; then
-    O_WHY="not enough time left in this run for the next observation"
+    O_WHY=${O_WHY:-$NO_TIME}
     return 3
   elif [ "$rc" != 0 ]; then
     O_WHY=$REF_DOWN
@@ -673,7 +683,7 @@ observe() {
   peer=''
   if [ "$rc" = 0 ]; then peer=$(rpc "$LOCAL_RPC" system_localPeerId '[]') || rc=$?; fi
   if [ "$rc" = 3 ]; then
-    O_WHY="not enough time left in this run for the next observation"
+    O_WHY=${O_WHY:-$NO_TIME}
     return 3
   elif [ "$rc" != 0 ] || ! is_hash "$lh"; then
     fail "the node returned no block hash for block $common"
@@ -681,7 +691,7 @@ observe() {
   fi
   rh=$(rpc "$REFERENCE_RPC" chain_getBlockHash "[$common]") || rc=$?
   if [ "$rc" = 3 ]; then
-    O_WHY="not enough time left in this run for the next observation"
+    O_WHY=${O_WHY:-$NO_TIME}
     return 3
   elif [ "$rc" != 0 ] || ! is_hash "$rh"; then
     O_WHY=$REF_DOWN
@@ -975,6 +985,32 @@ image_ok() {
 reset_check() {
   rm -rf "$CHECK"
   mkdir -p "$CHECK"
+  now > "$CHECK/started-at"
+}
+
+# epoch FILE: the number at the start of FILE, 0 when there is none
+epoch() {
+  local e=0
+  read -r e _ < "$1" 2> /dev/null || true
+  [[ $e =~ ^[0-9]+$ ]] && echo "$e" || echo 0
+}
+# last_restart: when this tool last restarted the observer (the check's restart, or the one after a stuck sync); 0: never
+last_restart() {
+  local a b
+  a=$(epoch "$CHECK/restarted-at") b=$(epoch "$CHECK/auto-restart")
+  [ "$a" -ge "$b" ] && echo "$a" || echo "$b"
+}
+# reach: the reachability for the receipt; pending when it was recorded before the observer's last (re)start, since a
+# test that ran before a restart says nothing about the node that runs now
+reach() {
+  local s
+  if [ "$OPT_REACH" != ok ] && [ "$OPT_REACH" != failed ]; then
+    echo pending
+    return
+  fi
+  s=$(epoch "$CHECK/started-at")
+  [ "$(last_restart)" -le "$s" ] || s=$(last_restart)
+  if [[ $OPT_REACH_AT =~ ^[0-9]+$ ]] && [ "$OPT_REACH_AT" -ge "$s" ]; then echo "$OPT_REACH"; else echo stale; fi
 }
 
 cmd_start() {
@@ -1046,8 +1082,7 @@ cmd_start() {
     ok "$CONTAINER started: keyless observer, P2P on 0.0.0.0:30333, public address /ip4/$OPT_IP/tcp/30333"
   fi
   check_rpc_loopback || return 1
-  next "test TCP 30333 from another network now: nc -vz -w 10 $OPT_IP 30333 (from your own machine, not this VPS)"
-  next "sudo ./flop-validator check (run it again while it exits 3)"
+  next "sudo ./flop-validator check (run it again while it exits 3); test TCP 30333 once it exits 0"
 }
 # The IPv4 used by start is kept, even when it was detected
 save_options_ip() {
@@ -1056,7 +1091,7 @@ save_options_ip() {
 }
 
 cmd_check() {
-  local phase rc due t1 restarted prev
+  local phase rc due t1 restarted prev r
   prepare check || return $?
   if ! container_info; then
     fail "the node is not started"
@@ -1092,9 +1127,9 @@ cmd_check() {
           fi
         fi
         rc=0
-        O_WHY=''
         observe || rc=$?
         [ "$rc" != 1 ] || return 1
+        [ "$rc" != 0 ] || O_WHY='' # a reason of an earlier pass no longer holds
         restarted=$(cat "$CHECK/restarted-at" 2> /dev/null || echo 0)
         if [ "$rc" = 0 ] && [ "$phase" != sync ]; then
           prev=obs1
@@ -1162,8 +1197,10 @@ cmd_check() {
         write_receipt
         ok "host check complete: synced, hashes match FLOP's public RPC, restart survived, Peer ID unchanged"
         info "receipt: $STATE/receipt.md (and receipt.json)"
-        if [ "${OPT_REACH:-pending}" = pending ]; then
-          next "test TCP 30333 from another network: nc -vz $OPT_IP 30333; then: sudo ./flop-validator receipt --reachability ok|failed --reachability-detail '<what you ran, from where>'"
+        r=$(reach)
+        [ "$r" != stale ] || info "reachability $OPT_REACH was recorded before the observer's last (re)start: test it again"
+        if [ "$r" != ok ] && [ "$r" != failed ]; then
+          next "test TCP 30333 from another network now that the node listens: nc -vz -w 10 $OPT_IP 30333 (refused: the node is restarting, try again a minute later, twice; no answer: a firewall); then: sudo ./flop-validator receipt --reachability ok|failed --reachability-detail '<what you ran, from where>'"
         else
           next "post the receipt (sudo ./flop-validator receipt) on your FLOP operator application: $APPLICATION_FORM"
         fi
@@ -1200,7 +1237,7 @@ host_capacity() {
     "${disk:-disk unknown}" "$(os_field PRETTY_NAME)"
 }
 write_receipt() {
-  local peer multiaddr stage tailscale reach after p1 p3 md=$STATE/receipt.md
+  local peer multiaddr stage tailscale r reach detail after p1 p3 md=$STATE/receipt.md
   peer=$(cat "$CHECK/peer-before" 2> /dev/null)
   multiaddr=/ip4/$OPT_IP/tcp/30333${peer:+/p2p/$peer}
   if [ -f "$CHECK/obs3.json" ]; then
@@ -1211,11 +1248,13 @@ write_receipt() {
     stage='syncing a keyless node'
   fi
   if tailscale_found; then tailscale='no: Tailscale was found on this host'; else tailscale='confirmed, no Tailscale on this host'; fi
-  case ${OPT_REACH:-pending} in
-    ok) reach="ok${OPT_REACH_DETAIL:+ ($OPT_REACH_DETAIL)}" ;;
-    failed) reach="failed${OPT_REACH_DETAIL:+ ($OPT_REACH_DETAIL)}" ;;
+  r=$(reach)
+  case $r in
+    ok | failed) reach="$r${OPT_REACH_DETAIL:+ ($OPT_REACH_DETAIL)}" ;;
+    stale) reach='pending (not yet tested from another network since the last restart of the observer)' ;;
     *) reach='pending (not yet tested from another network)' ;;
   esac
+  case $r in ok | failed) detail=$OPT_REACH_DETAIL ;; *) r=pending detail='' ;; esac
   after=pending
   if [ -f "$CHECK/obs3.json" ]; then
     p1=$(obs obs1 peer_id)
@@ -1256,7 +1295,7 @@ write_receipt() {
   } > "$md.tmp" && mv -f "$md.tmp" "$md"
   jq -n --arg stage "$stage" --arg release "$RELEASE_TAG" --arg image "$IMAGE_REF" --arg spec "$SPEC_SHA256" \
     --arg genesis "$GENESIS" --arg multiaddr "$multiaddr" --arg peer "$peer" --arg tailscale "$tailscale" \
-    --arg ip "$OPT_IP" --arg reach "${OPT_REACH:-pending}" --arg reach_detail "$OPT_REACH_DETAIL" \
+    --arg ip "$OPT_IP" --arg reach "$r" --arg reach_detail "$detail" \
     --arg provider "$OPT_PROVIDER" --arg region "$OPT_REGION" --arg capacity "$(host_capacity)" \
     --arg container "$CONTAINER" --arg volume "$VOLUME" \
     --argjson obs "$(for o in obs1 obs2 obs3; do if [ -f "$CHECK/$o.json" ]; then cat "$CHECK/$o.json"; else echo null; fi; done | jq -sc .)" \
@@ -1280,17 +1319,22 @@ cmd_receipt() {
   printf '\n'
   info "written to $STATE/receipt.md and $STATE/receipt.json"
   [ -f "$CHECK/obs3.json" ] || warn "the host check is not complete: lines marked pending (sudo ./flop-validator check)"
-  [ "${OPT_REACH:-pending}" != pending ] || warn "reachability pending: from another network run nc -vz $OPT_IP 30333, then add --reachability ok|failed"
+  case $(reach) in
+    pending) warn "reachability pending: from another network run nc -vz -w 10 $OPT_IP 30333, then add --reachability ok|failed" ;;
+    stale) warn "reachability pending: the result $OPT_REACH was recorded before the observer's last (re)start; from another network run nc -vz -w 10 $OPT_IP 30333 again, then add --reachability ok|failed" ;;
+  esac
   [ -n "$OPT_PROVIDER" ] || warn "provider and region: TO FILL (add --provider '<name>' --region '<region>')"
   info "post it on your application ($APPLICATION_FORM); it holds public values only"
 }
 
 cmd_status() {
-  local phase h
+  local phase h r
   require_root status || return 1
   load_options
   info "flop-validator $FLOP_VALIDATOR_VERSION, FLOP release $RELEASE_TAG, image $IMAGE"
-  info "public IPv4: ${OPT_IP:-unknown}; provider/region: ${OPT_PROVIDER:-unset}/${OPT_REGION:-unset}; reachability: ${OPT_REACH:-pending}"
+  r=$(reach)
+  [ "$r" != stale ] || r="pending (the last result predates the observer's last restart)"
+  info "public IPv4: ${OPT_IP:-unknown}; provider/region: ${OPT_PROVIDER:-unset}/${OPT_REGION:-unset}; reachability: $r"
   C_STATUS=none
   if have docker && container_info; then
     info "container $CONTAINER: $C_STATUS"
@@ -1308,7 +1352,7 @@ cmd_status() {
   info "host check: $(check_step)"
   if [ "$C_STATUS" = running ] && h=$(rpc "$LOCAL_RPC" system_health '[]'); then
     sync_read
-    info "sync: isSyncing $(jq -r .isSyncing <<< "$h"), $(sync_text "$(jq -r .peers <<< "$h")")"
+    info "sync: isSyncing $(jq -r .isSyncing <<< "$h"), $(sync_text "$(jq -r .isSyncing <<< "$h")" "$(jq -r .peers <<< "$h")")"
   fi
   if [ -f "$CHECK/auto-restart" ]; then
     read -r _ h _ < "$CHECK/auto-restart"

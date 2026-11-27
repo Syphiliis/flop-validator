@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.3 (2026-11-27)
+
+From the second real run by an AI on a VPS (27 November 2026).
+
+- Reachability: tested once `setup` exits 0, when the observer listens (the check restarts it before, and a test made
+  during the restart is refused). A refused connection is tried again twice, one minute apart, before `failed`;
+  refused means the node does not listen, a time-out points to a firewall. A result recorded before the observer's
+  last (re)start no longer counts: the receipt says `pending` and the last `NEXT:` of `check` and `setup` asks for the
+  test again.
+- After a restart (the check's, or the automatic one after a stuck sync), a silent node RPC gives
+  `WAIT: ... not answering yet: the node is restarting, its database takes about 2 minutes to reopen`; a run that ends
+  out of time keeps the reason found before instead of "not enough time left".
+- AGENTS.md: run `setup` directly; `preflight` alone is optional (it records nothing, so `setup` runs it again).
+  `--reachability-detail`: at most 120 characters, letters, digits, spaces and `. , : / ( ) + -`, no apostrophe; it
+  goes into FLOP's public issue.
+- `status`: `synced` instead of `? blocks/s` once the node no longer syncs.
+
 ## 0.1.2 (2026-11-27)
 
 From the first real run by an AI on a VPS (27 November 2026).

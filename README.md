@@ -46,7 +46,7 @@ Copy this to your AI assistant (Claude Code, Codex, Cursor or any agent that can
 
 ```text
 Set up a FLOP Testnet validator host check on my VPS with https://github.com/Syphiliis/flop-validator
-(tag v0.1.2). Read its AGENTS.md first and follow it exactly.
+(tag v0.1.3). Read its AGENTS.md first and follow it exactly.
 VPS: ssh root@<VPS_IPV4>    Provider: <provider>    Region: <region>
 When it is done, give me the receipt, the reachability result and what I still have to do.
 ```
@@ -63,8 +63,9 @@ takes a few minutes; it can take longer: the run of 27 November 2026 took about 
 Plan an hour or more. If the sync sticks, the tool restarts the observer once by itself, and stops with a
 report for FLOP if it sticks again.
 
-As soon as the observer has started, your AI checks from its own machine that TCP 30333 answers
-(`nc -vz <VPS_IPV4> 30333`) and records the result with `sudo ./flop-validator receipt --reachability ok`.
+Once `setup` exits 0, your AI checks from its own machine that TCP 30333 answers (`nc -vz -w 10 <VPS_IPV4> 30333`)
+and records the result with `sudo ./flop-validator receipt --reachability ok`. A test made before the observer's last
+restart no longer counts: the tool asks for it again.
 
 No AI? Run the same commands yourself on the VPS (see [AGENTS.md](AGENTS.md) for the sequence).
 

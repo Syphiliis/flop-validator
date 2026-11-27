@@ -50,7 +50,7 @@ Clone the release tag, or update an earlier clone to it. Do not pipe anything fr
 
 ```bash
 ssh root@<IPv4> 'command -v git > /dev/null || { apt-get -o DPkg::Lock::Timeout=600 update -q && apt-get -o DPkg::Lock::Timeout=600 install -y -q git; }'
-ssh root@<IPv4> 'if [ -d ~/flop-validator/.git ]; then git -C ~/flop-validator fetch --tags && git -C ~/flop-validator checkout v0.1.2; else git clone --branch v0.1.2 --depth 1 https://github.com/Syphiliis/flop-validator.git ~/flop-validator; fi'
+ssh root@<IPv4> 'if [ -d ~/flop-validator/.git ]; then git -C ~/flop-validator fetch --tags && git -C ~/flop-validator checkout v0.1.3; else git clone --branch v0.1.3 --depth 1 https://github.com/Syphiliis/flop-validator.git ~/flop-validator; fi'
 ```
 
 A fresh VPS often runs its own package updates at first boot: the git line then waits for them (up to 10 minutes).
@@ -60,15 +60,15 @@ A fresh VPS often runs its own package updates at first boot: the git line then 
 Ask the user first, if not given: the VPS public IPv4, the hosting provider and the region.
 
 ```bash
-ssh root@<IPv4> 'cd ~/flop-validator && sudo ./flop-validator preflight --public-ip <IPv4> --provider "<provider>" --region "<region>"'
 ssh root@<IPv4> 'cd ~/flop-validator && sudo ./flop-validator setup --public-ip <IPv4> --provider "<provider>" --region "<region>"'
 ```
 
-`preflight` changes nothing; read its `WARN:` lines and tell the user about them. A `WARN:` on resources (fewer than 8
-cores, less than 32 GB of RAM, less than 100 GB free) does not stop you: go on, tell the user, and the receipt records
-the capacity the host really has. `setup` runs `preflight`, `install`, `start` and `check` in order and stops at the
-first failure. While it exits 3, call it again, one call per tool call (options are remembered, so no option is needed
-again; steps already done are skipped):
+`setup` runs `preflight`, `install`, `start` and `check` in order and stops at the first failure. Its `preflight` part
+changes nothing; read its `WARN:` lines and tell the user about them. A `WARN:` on resources (fewer than 8 cores, less
+than 32 GB of RAM, less than 100 GB free) does not stop you: go on, tell the user, and the receipt records the capacity
+the host really has. Running `sudo ./flop-validator preflight` alone first is optional: it records nothing, so `setup`
+runs it again. While `setup` exits 3, call it again, one call per tool call (options are remembered, so no option is
+needed again; steps already done are skipped):
 
 ```bash
 ssh root@<IPv4> 'cd ~/flop-validator && sudo ./flop-validator setup'
@@ -84,8 +84,10 @@ While the node syncs, each `WAIT:` line gives the best block, the network head, 
 peers and the speed: pass it on to the user from time to time. `sudo ./flop-validator status` gives the same, and the
 step of the check.
 
-**Test the reachability as soon as `start` is done** (when `setup` reaches `== check`): see "Reachability" below. No
-need to wait for the sync.
+**Test the reachability once `setup` exits 0**: the observer then listens on TCP 30333 (see "Reachability" below).
+Before that, `check` restarts the observer, and a test that runs during the restart is refused. A result recorded
+before the observer's last restart no longer counts: the receipt says `pending` and the last `NEXT:` line asks for the
+test again.
 
 You may also run the steps one by one: `sudo ./flop-validator install`, `sudo ./flop-validator start`,
 `sudo ./flop-validator check`. `sudo ./flop-validator status` shows where it stands at any time.
@@ -103,7 +105,8 @@ Every line starts with `OK:`, `INFO:`, `WARN:`, `FAIL:`, `FIX:`, `WAIT:` or `NEX
 `RESULT: <command> <code> <word>`.
 
 What `check` does: observation 1 once the node is synced; a second one at least 60 s later; `docker restart` of the
-observer; a third one after it catches up. Each compares the finalized block hash with FLOP's public RPC
+observer (its RPC is then silent for about 2 minutes while its database reopens: `WAIT: ... the node is restarting`,
+call again); a third one after it catches up. Each compares the finalized block hash with FLOP's public RPC
 (`https://testnet.flop.network/`) at the lower of the two finalized heights. Heights must increase, the Peer ID must not
 change.
 
@@ -128,15 +131,25 @@ From your own machine (not the VPS):
 nc -vz -w 10 <IPv4> 30333
 ```
 
-`succeeded` / `open` means ok. Then record it on the VPS (double quotes outside, single quotes inside):
+- `succeeded` / `open`: ok.
+- `Connection refused`: nothing listens on 30333 yet, the node is restarting. Try again one minute later, twice at
+  most (one minute apart), before you record `failed`.
+- No answer within 10 seconds (time-out): a firewall probably drops TCP 30333. Record `failed`.
+
+Then record it on the VPS (double quotes outside, single quotes inside):
 
 ```bash
 ssh root@<IPv4> "cd ~/flop-validator && sudo ./flop-validator receipt --reachability ok --reachability-detail 'nc -vz from <where> at <UTC time>'"
 ```
 
-Use `--reachability failed` if it does not connect, and tell the user to open TCP 30333 in the provider's firewall
-panel. If you run on the VPS itself, leave it `pending` and give the user the `nc` command (on Windows PowerShell:
-`Test-NetConnection <IPv4> -Port 30333`).
+The text of `--reachability-detail` goes into FLOP's public issue: one line of at most 120 characters, made of letters,
+digits, spaces and `. , : / ( ) + -` only: no apostrophe (it would also break the `ssh` command above), no `@`, no
+link (`://`).
+
+Record `--reachability failed` only as said above. After a time-out, tell the user to open TCP 30333 in the provider's
+firewall panel. After three refusals, tell the user the node does not listen on 30333 (`sudo ./flop-validator status`
+shows it); a firewall is not the cause then. If you run on the VPS itself, leave it `pending` and give the user the `nc`
+command (on Windows PowerShell: `Test-NetConnection <IPv4> -Port 30333`).
 
 ## Common failures
 

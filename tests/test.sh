@@ -285,7 +285,8 @@ case $1 in
   restart)
     echo x >> "$F/restarts"
     [ ! -f "$F/peer-change" ] || echo 12D3KooWChangedPeerBBBBBBBBBBBBBBBBBBBBBBBBBBBB > "$F/peer"
-    [ ! -f "$F/restart-unsticks" ] || rm -f "$F/best" "$F/syncing" ;;
+    [ ! -f "$F/restart-unsticks" ] || rm -f "$F/best" "$F/syncing"
+    [ ! -f "$F/restart-silent" ] || touch "$F/local-down" ;; # the node's RPC silent while its database reopens
   rm) rm -rf "$C" ;;
   port) cat "$F/port-9944" 2> /dev/null || echo 127.0.0.1:9944 ;;
   logs) echo "fake node log line" ;;
@@ -911,6 +912,78 @@ run preflight --public-ip "$IP"
 check "preflight alone still writes nothing" eval 'rc_is 0 && [ ! -e "$STATE" ]'
 
 # =================================================================================================================
+echo "# v0.1.3: reachability once the node listens; stale after a restart"
+fresh
+run start --public-ip "$IP"
+check "start: no reachability test asked before the check (the check restarts the observer)" \
+  eval 'rc_is 0 && lacks "from another network now:" && has "NEXT: sudo ./flop-validator check (run it again while it exits 3); test TCP 30333 once it exits 0"'
+start_node
+run receipt --reachability ok --reachability-detail 'nc -vz from a laptop, succeeded'
+run check --max-wait 300
+check "reachability recorded before the check's restart: the receipt says pending, with no detail" \
+  eval 'rc_is 0 && grep -qF "30333 from another network): pending (not yet tested from another network since the last restart of the observer)" "$STATE/receipt.md" && [ "$(jq -r .reachability "$STATE/receipt.json")" = pending ] && [ -z "$(jq -r .reachability_detail "$STATE/receipt.json")" ]'
+check "reachability recorded before the restart: the last NEXT of check asks for the test" \
+  eval 'grep "^NEXT:" "$W/out" | tail -n 1 | grep -qF "NEXT: test TCP 30333 from another network now that the node listens: nc -vz -w 10 $IP 30333"'
+run status
+check "status: a reachability recorded before the restart is pending" has "reachability: pending (the last result predates"
+run receipt --reachability ok --reachability-detail 'nc -vz from a laptop, succeeded'
+check "reachability recorded after the restart: ok in the receipt" \
+  eval 'rc_is 0 && grep -qF "30333 from another network): ok (nc -vz from a laptop, succeeded)" "$R" && [ "$(jq -r .reachability "$STATE/receipt.json")" = ok ]'
+run check
+check "check once the reachability is fresh: the last NEXT says post the receipt" \
+  eval 'rc_is 0 && grep "^NEXT:" "$W/out" | tail -n 1 | grep -qF "NEXT: post the receipt"'
+start_node
+run check --max-wait 300
+printf 'public_ip=%s\nreachability=ok\n' "$IP" > "$STATE/options" # written by v0.1.2: no time of the test
+run receipt
+check "a reachability kept from an earlier version (no time recorded): pending, asked again" \
+  eval 'rc_is 0 && grep -qF "since the last restart of the observer" "$R" && has "WARN: reachability pending: the result ok was recorded before"'
+fresh
+rm -f "$FAKE_STATE/bin/docker"
+run setup --public-ip "$IP" --max-wait 300
+check "setup: its last NEXT asks for the reachability test while it is pending" \
+  eval 'rc_is 0 && grep "^NEXT:" "$W/out" | tail -n 1 | grep -qF "NEXT: test TCP 30333 from another network now that the node listens"'
+run receipt --reachability failed --reachability-detail 'nc -vz from a laptop, timed out'
+run setup
+check "setup after a fresh failed result: the last NEXT says post the receipt" \
+  eval 'rc_is 0 && grep "^NEXT:" "$W/out" | tail -n 1 | grep -qF "NEXT: post the receipt"'
+
+echo "# v0.1.3: WAIT after a restart"
+bad=''
+for mw in 120 121 122 123 124; do
+  start_node
+  touch "$FAKE_STATE/restart-silent"
+  run check --max-wait "$mw"
+  { rc_is 3 && [ -f "$STATE/check/obs2.json" ] && [ ! -f "$STATE/check/obs3.json" ] &&
+    grep "^WAIT:" "$W/out" | tail -n 1 | grep -qF "not answering yet: the node is restarting, its database takes about 2 minutes to reopen" &&
+    lacks "not enough time left"; } || bad="$bad $mw"
+done
+check "after the check's restart, a silent node RPC: the WAIT says the node is restarting, never 'not enough time left' (--max-wait 120 to 124)" eval '[ -z "$bad" ]'
+rm -f "$FAKE_STATE/local-down"
+run check --max-wait 300
+check "after the check's restart, once the node's RPC answers: the check completes" eval 'rc_is 0 && [ -f "$STATE/check/obs3.json" ]'
+start_node
+touch "$FAKE_STATE/syncing"
+echo 5000 > "$FAKE_STATE/best"
+run check --max-wait 30
+advance 901
+run check --max-wait 30
+touch "$FAKE_STATE/local-down"
+advance 60
+run check --max-wait 30
+check "after the automatic restart, a silent node RPC: the WAIT says the node is restarting" \
+  eval 'rc_is 3 && has "WAIT: the node'"'"'s RPC on 127.0.0.1:9944 is not answering yet: the node is restarting, its database takes about 2 minutes to reopen"'
+advance 600
+run check --max-wait 30
+check "10 min after the restart, a silent node RPC is no longer called restarting" \
+  eval 'rc_is 3 && has "not answering yet" && lacks "the node is restarting"'
+
+echo "# v0.1.3: status of a synced node"
+start_node
+run status
+check "status of a synced node: synced, not '? blocks/s'" eval 'rc_is 0 && has "sync: isSyncing false, best #" && has " peers, synced" && lacks "blocks/s"'
+
+# =================================================================================================================
 echo "# FIX lines"
 fixes=$(grep -E '^[[:space:]]*fix "' "$SCRIPT")
 check "the script has FIX lines to check (more than 20)" eval '[ "$(wc -l <<< "$fixes")" -gt 20 ]'
@@ -945,14 +1018,15 @@ check "AGENTS.md: the git line waits for the package lock" eval 'grep -F "instal
 check "AGENTS.md and README.md: no wait between calls" eval '! grep -qiE "wait about [0-9]+ seconds" "$ROOT_DIR/AGENTS.md" "$ROOT_DIR/README.md"'
 check "AGENTS.md: the reachability record fits in ssh, no nested single quotes" \
   eval 'grep -qE "^ssh root@<IPv4> \"cd ~/flop-validator && sudo \./flop-validator receipt --reachability ok --reachability-detail '"'"'[^'"'"'\"]*'"'"'\"$" "$ROOT_DIR/AGENTS.md"'
-check "AGENTS.md: reachability tested as soon as start is done" grep -qF "Test the reachability as soon as \`start\` is done" "$ROOT_DIR/AGENTS.md"
+check "AGENTS.md: reachability tested once setup exits 0, not as soon as start is done" \
+  eval 'grep -qF "Test the reachability once \`setup\` exits 0" "$ROOT_DIR/AGENTS.md" && ! grep -qiF "as soon as \`start\`" "$ROOT_DIR/AGENTS.md"'
 check "AGENTS.md: a resource WARN does not stop the run" grep -qF "does not stop you" "$ROOT_DIR/AGENTS.md"
 check "AGENTS.md and README.md: plan an hour or more for the sync" eval 'grep -qF "an hour or more" "$ROOT_DIR/AGENTS.md" && grep -qF "an hour or more" "$ROOT_DIR/README.md"'
 check "AGENTS.md: a stuck-sync failure means stop and report to FLOP, no restart by the agent" \
   eval 'grep -qF "Never restart the" "$ROOT_DIR/AGENTS.md" && grep -qF "tool fails on a stuck sync" "$ROOT_DIR/AGENTS.md"'
 ver=$(sed -n 's/^readonly FLOP_VALIDATOR_VERSION=//p' "$SCRIPT")
 check "version $ver: the clone tag of README.md and AGENTS.md, and CHANGELOG.md" \
-  eval '[ "$ver" = 0.1.2 ] && grep -qF "(tag v$ver)" "$ROOT_DIR/README.md" && grep -qF "checkout v$ver; else git clone --branch v$ver " "$ROOT_DIR/AGENTS.md" && grep -qF "## $ver " "$ROOT_DIR/CHANGELOG.md"'
+  eval '[ "$ver" = 0.1.3 ] && grep -qF "(tag v$ver)" "$ROOT_DIR/README.md" && grep -qF "checkout v$ver; else git clone --branch v$ver " "$ROOT_DIR/AGENTS.md" && grep -qF "## $ver " "$ROOT_DIR/CHANGELOG.md"'
 check "AGENTS.md and README.md wrap no command in a shell loop (one tool call per command)" \
   eval '! grep -qE "(until|while|for) .*flop-validator" "$ROOT_DIR/AGENTS.md" "$ROOT_DIR/README.md"'
 check "AGENTS.md: every SSH command enters the repository first" \
@@ -964,6 +1038,15 @@ check "docs/after-seat-confirmation.md installs the CLI at one exact version" \
 check "docs/after-seat-confirmation.md gives the bundle URL and checks SHA256SUMS" \
   eval 'grep -qF "releases/download/testnet/v0.1.0-early.1/validator-public-testnet-0.5.0-testnet.2.tar.gz" "$ROOT_DIR/docs/after-seat-confirmation.md" && grep -qF "sha256sum -c SHA256SUMS" "$ROOT_DIR/docs/after-seat-confirmation.md"'
 check "README promises no sync duration of its own" eval '! grep -qiE "sync takes a few minutes\)" "$ROOT_DIR/README.md" && grep -qF "it can take longer" "$ROOT_DIR/README.md"'
+# v0.1.3
+check "AGENTS.md: setup is run directly; preflight alone is optional" \
+  eval '! grep -qE "^ssh root@<IPv4> .*flop-validator preflight" "$ROOT_DIR/AGENTS.md" && grep -qF "flop-validator setup --public-ip <IPv4>" "$ROOT_DIR/AGENTS.md" && grep -qF "preflight\` alone first is optional" "$ROOT_DIR/AGENTS.md"'
+check "AGENTS.md: a refused test is tried again twice, one minute apart; a time-out points to a firewall" \
+  eval 'grep -qF "Connection refused" "$ROOT_DIR/AGENTS.md" && grep -qF "twice at" "$ROOT_DIR/AGENTS.md" && grep -qF "one minute apart" "$ROOT_DIR/AGENTS.md" && grep -qF "a firewall probably drops TCP 30333" "$ROOT_DIR/AGENTS.md"'
+check "AGENTS.md: the rules of --reachability-detail (120 characters, the characters allowed, no apostrophe, public issue)" \
+  eval 'grep -qF "at most 120 characters" "$ROOT_DIR/AGENTS.md" && grep -qF "\`. , : / ( ) + -\` only: no apostrophe" "$ROOT_DIR/AGENTS.md" && grep -qF "goes into FLOP'"'"'s public issue" "$ROOT_DIR/AGENTS.md"'
+check "README: reachability tested once setup exits 0" \
+  eval 'grep -qF "Once \`setup\` exits 0, your AI checks" "$ROOT_DIR/README.md" && ! grep -qF "As soon as the observer has started" "$ROOT_DIR/README.md"'
 check "pins.yml runs every day" grep -qF 'cron: "17 6 * * *"' "$ROOT_DIR/.github/workflows/pins.yml"
 
 echo "1..$((PASS + FAILS))"
