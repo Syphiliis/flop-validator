@@ -34,13 +34,19 @@ On [EasyNode](https://easy-node.xyz), take **Enterprise** (16 vCPU, 64 GB RAM), 
 least, NVMe if offered. Order it **without** the "Flop Validator" add-on: that add-on runs another FLOP node on the
 same ports (30333 and 9944), and the check refuses to start next to it. Choose Ubuntu 24.04.
 
+## Before you start: SSH by key
+
+Your AI connects to the VPS as root over SSH, with your SSH key, never with a password. Add your public key to the VPS
+once (for example `ssh-copy-id root@<VPS_IPV4>` from your computer, or in your provider's panel). Check it: the
+command `ssh -o BatchMode=yes root@<VPS_IPV4> true` must return without asking anything.
+
 ## Give it to your AI
 
 Copy this to your AI assistant (Claude Code, Codex, Cursor or any agent that can run shell commands):
 
 ```text
 Set up a FLOP Testnet validator host check on my VPS with https://github.com/Syphiliis/flop-validator
-(tag v0.1.1). Read its AGENTS.md first and follow it exactly.
+(tag v0.1.2). Read its AGENTS.md first and follow it exactly.
 VPS: ssh root@<VPS_IPV4>    Provider: <provider>    Region: <region>
 When it is done, give me the receipt, the reachability result and what I still have to do.
 ```
@@ -52,9 +58,13 @@ sudo ./flop-validator setup --public-ip <VPS_IPV4> --provider '<provider>' --reg
 ```
 
 again, one call at a time, until it exits 0. Exit code 3 means "not finished yet, run it again"; each call returns
-within 90 seconds. FLOP's prep kit says a full sync takes a few minutes; it can take longer. From its own machine,
-it then checks that TCP 30333 answers (`nc -vz <VPS_IPV4> 30333`) and records the
-result with `sudo ./flop-validator receipt --reachability ok`.
+within 90 seconds and shows the sync progress (best block, network head, percentage). FLOP's prep kit says a full sync
+takes a few minutes; it can take longer: the run of 27 November 2026 took about 70 minutes of sync on a small VPS.
+Plan an hour or more. If the sync sticks, the tool restarts the observer once by itself, and stops with a
+report for FLOP if it sticks again.
+
+As soon as the observer has started, your AI checks from its own machine that TCP 30333 answers
+(`nc -vz <VPS_IPV4> 30333`) and records the result with `sudo ./flop-validator receipt --reachability ok`.
 
 No AI? Run the same commands yourself on the VPS (see [AGENTS.md](AGENTS.md) for the sequence).
 

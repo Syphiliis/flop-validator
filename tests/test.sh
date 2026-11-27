@@ -157,10 +157,11 @@ EOF
 # curl: FLOP's release files, GitHub's release list, Docker's key, and the two JSON-RPC endpoints
 fake curl << 'EOF'
 #!/usr/bin/env bash
-out='' data='' url='' mt=none
+out='' data='' url='' mt=none fmt=''
 while [ $# -gt 0 ]; do
   case $1 in
     -o) out=$2; shift ;;
+    -w) fmt=$2; shift ;;
     --data) data=$2; shift ;;
     --max-time) mt=$2; shift ;;
     -H) shift ;;
@@ -181,11 +182,18 @@ height() { # height local|ref
   [ ! -f "$F/ref-stall" ] || [ "$1" != ref ] || { echo 1000; return; } # reference stuck: the common height stops
   [ "$1" = local ] && echo "$l" || echo $((l + 2))
 }
+best() { # best local|ref: $FAKE_STATE/best holds a stuck best block of the node
+  if [ "$1" = local ] && [ -f "$F/best" ]; then cat "$F/best"; else echo $(($(height "$1") + 3)); fi
+}
 answer() { # answer local|ref
   local m p r
   m=$(jq -r .method <<< "$data")
   p=$(jq -c .params <<< "$data")
   echo "curl $1 $m $p" >> "$FAKE_CALLS"
+  if [ "$1" = ref ] && [ -f "$F/ref-error" ]; then # FLOP's public RPC answers a JSON-RPC error
+    printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"upstream unavailable"}}\n'
+    return
+  fi
   case $m in
     chain_getBlockHash)
       if [ "$p" = '[0]' ]; then
@@ -197,7 +205,12 @@ answer() { # answer local|ref
       fi
       r="\"$r\"" ;;
     chain_getFinalizedHead) r="\"$(h "head-$1-$(height "$1")")\"" ;;
-    chain_getHeader) r=$(printf '{"number":"0x%x","parentHash":"0x00"}' "$(height "$1")") ;;
+    chain_getHeader) # with no block hash: the best block; with one: the finalized block asked for
+      if [ "$p" = '[]' ]; then r=$(best "$1"); else r=$(height "$1"); fi
+      r=$(printf '{"number":"0x%x","parentHash":"0x00"}' "$r") ;;
+    system_syncState)
+      r=$(printf '{"startingBlock":0,"currentBlock":%s,"highestBlock":%s}' "$(best local)" \
+        "$(cat "$F/target" 2> /dev/null || echo $(($(height ref) + 5)))") ;;
     system_health)
       s=false
       [ ! -f "$F/syncing" ] || s=true
@@ -210,11 +223,13 @@ answer() { # answer local|ref
 case $url in
   https://api.github.com/repos/flop-labs/network/releases*)
     echo "curl github releases" >> "$FAKE_CALLS"
-    [ ! -f "$F/gh-down" ] || exit 22
+    if [ -f "$F/gh-down" ]; then [ -z "$fmt" ] || printf '\n000'; exit 7; fi
+    if [ -f "$F/gh-403" ]; then printf '{"message":"API rate limit exceeded"}'; [ -z "$fmt" ] || printf '\n403'; exit 0; fi
     rel='{"tag_name":"testnet/v0.1.0-early.1","draft":false,"prerelease":true,"published_at":"2026-11-26T04:32:18Z"}'
     rel="$rel,{\"tag_name\":\"devnet/v9.9.9\",\"draft\":false,\"published_at\":\"2027-01-01T00:00:00Z\"}"
     [ ! -f "$F/gh-newer" ] || rel="$rel,{\"tag_name\":\"testnet/v0.1.1\",\"draft\":false,\"published_at\":\"2026-12-01T00:00:00Z\"}"
-    write "[$rel]" ;;
+    write "[$rel]"
+    [ -z "$fmt" ] || printf '\n200' ;;
   https://download.docker.com/linux/*/gpg) echo "curl docker key" >> "$FAKE_CALLS"; write "FAKE DOCKER KEY" ;;
   */releases/download/testnet/v0.1.0-early.1/flop_testnet-918abd58fb16306b.raw.json)
     echo "curl spec" >> "$FAKE_CALLS"
@@ -225,7 +240,10 @@ case $url in
     [ ! -f "$F/sha-file-bad" ] || s=$(printf 'other' | "$REAL_SHA" | cut -d' ' -f1)
     write "$s  flop_testnet-918abd58fb16306b.raw.json" ;;
   http://127.0.0.1:9944/) [ ! -f "$F/local-down" ] || exit 7; answer local ;;
-  https://testnet.flop.network/) [ ! -f "$F/ref-down" ] || exit 7; answer ref ;;
+  https://testnet.flop.network/)
+    [ ! -f "$F/ref-down" ] || exit 7
+    [ ! -f "$F/ref-502" ] || exit 22 # curl --fail on an HTTP 502
+    answer ref ;;
   *) echo "curl UNEXPECTED $url" >> "$FAKE_CALLS"; exit 6 ;;
 esac
 EOF
@@ -266,7 +284,8 @@ case $1 in
   start) echo running > "$C/status" ;;
   restart)
     echo x >> "$F/restarts"
-    [ ! -f "$F/peer-change" ] || echo 12D3KooWChangedPeerBBBBBBBBBBBBBBBBBBBBBBBBBBBB > "$F/peer" ;;
+    [ ! -f "$F/peer-change" ] || echo 12D3KooWChangedPeerBBBBBBBBBBBBBBBBBBBBBBBBBBBB > "$F/peer"
+    [ ! -f "$F/restart-unsticks" ] || rm -f "$F/best" "$F/syncing" ;;
   rm) rm -rf "$C" ;;
   port) cat "$F/port-9944" 2> /dev/null || echo 127.0.0.1:9944 ;;
   logs) echo "fake node log line" ;;
@@ -764,6 +783,134 @@ run setup --public-ip "$IP"
 check "setup stops at the first failure (preflight), nothing installed" eval 'rc_is 1 && ! called "apt-get" && ! called "docker run"'
 
 # =================================================================================================================
+echo "# v0.1.2: FLOP's public RPC down is not a failure"
+start_node
+touch "$FAKE_STATE/ref-502"
+run check --max-wait 30
+check "check: FLOP's public RPC answers HTTP 502: exit 3 (run again), not 1" eval 'rc_is 3 && has "is not answering or answered an error" && lacks "FAIL:"'
+rm -f "$FAKE_STATE/ref-502"
+touch "$FAKE_STATE/ref-error"
+run check --max-wait 30
+check "check: FLOP's public RPC answers a JSON-RPC error: exit 3" eval 'rc_is 3 && lacks "FAIL:"'
+rm -f "$FAKE_STATE/ref-error"
+run check --max-wait 300
+check "check: once FLOP's public RPC answers again, the check completes" eval 'rc_is 0 && [ -f "$STATE/check/obs3.json" ]'
+start_node
+run check --max-wait 30
+touch "$FAKE_STATE/ref-down"
+advance 61
+run check --max-wait 30
+check "check: FLOP's public RPC silent at observation 2: exit 3, observation 1 kept" eval 'rc_is 3 && [ -f "$STATE/check/obs1.json" ] && [ ! -f "$STATE/check/obs2.json" ] && lacks "FAIL:"'
+fresh
+touch "$FAKE_STATE/ref-502"
+run preflight --public-ip "$IP"
+check "preflight: FLOP's public RPC answers 502: WARN, preflight passes" eval 'rc_is 0 && has "WARN: FLOP'"'"'s public RPC"'
+run start --public-ip "$IP"
+check "start: FLOP's public RPC answers 502: WARN, the observer starts" eval 'rc_is 0 && called "docker run"'
+
+# =================================================================================================================
+echo "# v0.1.2: stuck sync, one automatic restart"
+start_node
+touch "$FAKE_STATE/syncing"
+echo 5000 > "$FAKE_STATE/best"
+echo 10000 > "$FAKE_STATE/target"
+run check --max-wait 30
+check "stuck sync: under 15 min at the same best block, exit 3 and no restart" eval 'rc_is 3 && [ "$(count "docker restart")" = 0 ]'
+advance 901
+run check --max-wait 30
+check "stuck sync: 15 min at the same best block: one docker restart of the observer, exit 3" \
+  eval 'rc_is 3 && [ "$(count "docker restart flop-testnet-observer")" = 1 ] && has "restarting the observer once" && [ -f "$STATE/check/auto-restart" ]'
+touch "$FAKE_STATE/local-down"
+advance 60
+run check --max-wait 30
+check "stuck sync: the node's RPC silent while its database reopens: exit 3" eval 'rc_is 3 && has "not answering yet" && lacks "FAIL:"'
+rm -f "$FAKE_STATE/local-down"
+advance 300
+run check --max-wait 30
+check "stuck sync: still stuck less than 15 min after the restart: exit 3, no second restart" eval 'rc_is 3 && [ "$(count "docker restart")" = 1 ]'
+advance 601
+run check --max-wait 30
+check "stuck sync: stuck again 15 min after the restart: exit 1, no second restart" \
+  eval 'rc_is 1 && [ "$(count "docker restart")" = 1 ] && has "FAIL: sync stuck again at best block #5000" && has "after one automatic restart"'
+check "stuck sync: the failure gives best, finalized, UTC time and image digest, and FIX: tell the user; report it to FLOP" \
+  eval 'has "(finalized #" && has "since 20" && has "$IMAGE_REF" && has "FIX: tell the user; report it to FLOP"'
+advance 901
+run check --max-wait 30
+check "stuck sync: a re-run after the failure fails again, still no second restart" eval 'rc_is 1 && [ "$(count "docker restart")" = 1 ]'
+start_node
+touch "$FAKE_STATE/syncing" "$FAKE_STATE/restart-unsticks"
+echo 5000 > "$FAKE_STATE/best"
+run check --max-wait 30
+advance 901
+run check --max-wait 30
+advance 10
+run check --max-wait 300
+check "stuck sync: the restart frees the sync, the check then completes" eval 'rc_is 0 && [ -f "$STATE/check/obs3.json" ] && [ -f "$STATE/check/auto-restart" ] && lacks "FAIL:"'
+start_node
+touch "$FAKE_STATE/syncing"
+run check --max-wait 30
+advance 901
+run check --max-wait 30
+advance 901
+run check --max-wait 30
+check "syncing with a best block that advances for 30 min: no restart" eval 'rc_is 3 && [ "$(count "docker restart")" = 0 ]'
+
+# =================================================================================================================
+echo "# v0.1.2: progress"
+start_node
+touch "$FAKE_STATE/syncing"
+echo 5000 > "$FAKE_STATE/best"
+echo 10000 > "$FAKE_STATE/target"
+run check --max-wait 30
+check "WAIT while syncing: best block, network head, percentage, finalized, peers" \
+  eval 'rc_is 3 && has "WAIT: the node is syncing: best #5000 of #10000 (50.0 %), finalized #" && has ", 12 peers, "'
+echo 5100 > "$FAKE_STATE/best"
+advance 100
+run check --max-wait 30
+check "WAIT while syncing: speed in blocks per second" has "best #5100 of #10000 (51.0 %)"
+check "WAIT while syncing: speed measured over a minute or more (100 blocks in about 2 min: 0.5 to 1.0 blocks/s)" \
+  grep -qE "best #5100 .*, (0\.[5-9]|1\.0) blocks/s" "$W/out"
+run status
+check "status while syncing: the step of the check and the progress" \
+  eval 'rc_is 0 && has "host check: step 1 of 4: waiting for the node to sync" && has "sync: isSyncing true, best #5100 of #10000"'
+start_node
+run check --max-wait 30
+run status
+check "status after observation 1: step 2 of 4" has "host check: step 2 of 4: observation 1 done at"
+fresh
+run status
+check "status before start: not running" has "host check: not running"
+
+# =================================================================================================================
+echo "# v0.1.2: cheap re-runs"
+fresh
+rm -f "$FAKE_STATE/bin/docker"
+run setup --public-ip "$IP" --max-wait 300
+gh1=$(count "curl github releases")
+check "setup on a bare host: exit 0, GitHub's API read once (the read is kept for start)" eval 'rc_is 0 && [ "$gh1" = 1 ]'
+advance 600
+run setup --max-wait 300
+check "setup again within the hour: preflight, install and start skipped, no GitHub call, no second docker run" \
+  eval 'rc_is 0 && has "preflight passed at" && has "install skipped" && has "start skipped" && [ "$(count "curl github releases")" = "$gh1" ] && [ "$(count "docker run")" = 1 ]'
+advance 3000
+run setup --max-wait 300
+check "setup again after an hour: preflight runs again, one more GitHub call" \
+  eval 'rc_is 0 && ! has "preflight passed at" && [ "$(count "curl github releases")" = $((gh1 + 1)) ]'
+fresh
+run start --public-ip "$IP"
+run start
+check "start twice within the hour: the second start reads the kept release" eval 'rc_is 0 && [ "$(count "curl github releases")" = 1 ] && has "kept for an hour"'
+fresh
+touch "$FAKE_STATE/gh-403"
+run preflight --public-ip "$IP"
+check "GitHub's rate limit (HTTP 403): WARN, preflight passes" eval 'rc_is 0 && has "WARN: cannot read FLOP'"'"'s releases on GitHub (HTTP 403, GitHub'"'"'s rate limit)"'
+run start --public-ip "$IP"
+check "GitHub's rate limit (HTTP 403): WARN, start goes on" eval 'rc_is 0 && called "docker run"'
+fresh
+run preflight --public-ip "$IP"
+check "preflight alone still writes nothing" eval 'rc_is 0 && [ ! -e "$STATE" ]'
+
+# =================================================================================================================
 echo "# FIX lines"
 fixes=$(grep -E '^[[:space:]]*fix "' "$SCRIPT")
 check "the script has FIX lines to check (more than 20)" eval '[ "$(wc -l <<< "$fixes")" -gt 20 ]'
@@ -790,6 +937,22 @@ check "docs/after-seat-confirmation.md installs no @flop-labs/cli 0.9" \
 check "docs/after-seat-confirmation.md asks for CLI 0.10.3 or later" grep -qF "v=0.10.3" "$ROOT_DIR/docs/after-seat-confirmation.md"
 check "AGENTS.md: post only the receipt, no promotion in FLOP's issues" grep -qiF "no promotion" "$ROOT_DIR/AGENTS.md"
 check "CLAUDE.md imports AGENTS.md" grep -qxF "@AGENTS.md" "$ROOT_DIR/CLAUDE.md"
+# v0.1.2
+check "AGENTS.md step 0: SSH by key checked with BatchMode, the user adds the key, never a password" \
+  eval 'grep -qF "ssh -o BatchMode=yes root@<IPv4> true" "$ROOT_DIR/AGENTS.md" && grep -qF "ssh-copy-id" "$ROOT_DIR/AGENTS.md" && grep -qiF "never ask for, type or store a password" "$ROOT_DIR/AGENTS.md"'
+check "README: SSH key prerequisite" eval 'grep -qF "ssh -o BatchMode=yes root@<VPS_IPV4> true" "$ROOT_DIR/README.md" && grep -qF "ssh-copy-id" "$ROOT_DIR/README.md"'
+check "AGENTS.md: the git line waits for the package lock" eval 'grep -F "install -y -q git" "$ROOT_DIR/AGENTS.md" | grep -qF "DPkg::Lock::Timeout=600"'
+check "AGENTS.md and README.md: no wait between calls" eval '! grep -qiE "wait about [0-9]+ seconds" "$ROOT_DIR/AGENTS.md" "$ROOT_DIR/README.md"'
+check "AGENTS.md: the reachability record fits in ssh, no nested single quotes" \
+  eval 'grep -qE "^ssh root@<IPv4> \"cd ~/flop-validator && sudo \./flop-validator receipt --reachability ok --reachability-detail '"'"'[^'"'"'\"]*'"'"'\"$" "$ROOT_DIR/AGENTS.md"'
+check "AGENTS.md: reachability tested as soon as start is done" grep -qF "Test the reachability as soon as \`start\` is done" "$ROOT_DIR/AGENTS.md"
+check "AGENTS.md: a resource WARN does not stop the run" grep -qF "does not stop you" "$ROOT_DIR/AGENTS.md"
+check "AGENTS.md and README.md: plan an hour or more for the sync" eval 'grep -qF "an hour or more" "$ROOT_DIR/AGENTS.md" && grep -qF "an hour or more" "$ROOT_DIR/README.md"'
+check "AGENTS.md: a stuck-sync failure means stop and report to FLOP, no restart by the agent" \
+  eval 'grep -qF "Never restart the" "$ROOT_DIR/AGENTS.md" && grep -qF "tool fails on a stuck sync" "$ROOT_DIR/AGENTS.md"'
+ver=$(sed -n 's/^readonly FLOP_VALIDATOR_VERSION=//p' "$SCRIPT")
+check "version $ver: the clone tag of README.md and AGENTS.md, and CHANGELOG.md" \
+  eval '[ "$ver" = 0.1.2 ] && grep -qF "(tag v$ver)" "$ROOT_DIR/README.md" && grep -qF "checkout v$ver; else git clone --branch v$ver " "$ROOT_DIR/AGENTS.md" && grep -qF "## $ver " "$ROOT_DIR/CHANGELOG.md"'
 check "AGENTS.md and README.md wrap no command in a shell loop (one tool call per command)" \
   eval '! grep -qE "(until|while|for) .*flop-validator" "$ROOT_DIR/AGENTS.md" "$ROOT_DIR/README.md"'
 check "AGENTS.md: every SSH command enters the repository first" \

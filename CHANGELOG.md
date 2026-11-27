@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.2 (2026-11-27)
+
+From the first real run by an AI on a VPS (27 November 2026).
+
+- FLOP's public RPC silent, in HTTP error (a 502 was seen) or unreadable: exit 3 ("run again"), never 1. Only a value
+  read and different (genesis, block hash at the common height) fails.
+- Stuck sync: the node's best block, and since when, are kept; the same best block for 15 minutes while syncing makes
+  the tool restart the observer once (`docker restart flop-testnet-observer`, the prep kit's command: same container,
+  same volume) and exit 3. Stuck again 15 minutes after that restart: exit 1 with the best and finalized blocks, the
+  time and the image digest, and `FIX: tell the user; report it to FLOP`; no second restart. (On 27 November, a sync
+  stuck at block 189 760 started again after one restart.)
+- Progress: each `WAIT:` of the sync gives the best block, the network head, the percentage, the finalized block, the
+  peers and the speed; `status` gives the step of the check and the same progress.
+- Cheaper re-runs: `setup` skips a preflight it passed less than an hour ago, an install already in place and a start
+  already running with the pinned image; FLOP's latest release is read from GitHub at most once an hour; GitHub's rate
+  limit (403, 429) is a `WARN`.
+- AGENTS.md: SSH by key checked first (`ssh -o BatchMode=yes`), never a password; no wait between calls; the git line
+  waits for the package lock; reachability tested right after `start`, with a command that fits in `ssh`; a
+  resource `WARN:` does not stop the run; plan an hour or more for the sync (FLOP's kit says "a few minutes"; the run of
+  27 November 2026 took about 70 minutes of sync on a 4-vCPU, 8 GB VPS). README: SSH key prerequisite.
+
 ## 0.1.1 (2026-11-27)
 
 - Asks for FLOP CLI 0.10.3 or later (docs/after-seat-confirmation.md, README.md): from 0.10.3, `flop validator join`

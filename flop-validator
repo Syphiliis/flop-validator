@@ -14,7 +14,7 @@
 set -uo pipefail
 umask 022
 
-readonly FLOP_VALIDATOR_VERSION=0.1.1
+readonly FLOP_VALIDATOR_VERSION=0.1.2
 readonly REPO=https://github.com/Syphiliis/flop-validator
 
 # Pinned inputs, from FLOP's release "FLOP Testnet v0.1.0-early.1" (https://github.com/flop-labs/network/releases)
@@ -45,6 +45,8 @@ readonly PACKAGES=(ca-certificates curl jq netcat-openbsd util-linux)
 readonly WAIT_BETWEEN=60  # seconds between observation 1 and observation 2 (FLOP's RPC replica guide)
 readonly MAX_LAG=100      # finalized blocks behind the reference before the node counts as synced
 readonly STALL_LIMIT=900  # seconds after the restart before a finality that does not advance is a failure
+readonly STUCK_LIMIT=900  # seconds a syncing node may keep the same best block before it counts as stuck
+readonly CACHE_TTL=3600   # seconds a passed setup preflight and a read of FLOP's latest release are kept
 readonly MIN_FREE_GB=100
 
 # Tests only: a directory that stands for / (paths only; it never turns a check off)
@@ -55,8 +57,8 @@ readonly CHECK=$STATE/check
 readonly RUN=$STATE/run
 
 OPT_IP='' OPT_PROVIDER='' OPT_REGION='' OPT_REACH='' OPT_REACH_DETAIL='' MAX_WAIT=90
-SET_KEYS=() FAILED=0 LOCKED=0 DEADLINE=0 CMD=flop-validator
-O_UTC='' O_LOCAL='' O_REF='' O_COMMON='' O_HASH='' O_PEERS='' O_PEER='' O_WHY=''
+SET_KEYS=() FAILED=0 LOCKED=0 DEADLINE=0 CMD=flop-validator CACHE_WRITE=0
+O_UTC='' O_LOCAL='' O_REF='' O_COMMON='' O_HASH='' O_PEERS='' O_PEER='' O_WHY='' S_BEST='' S_TARGET='' S_FIN=''
 C_STATUS='' C_IMAGE='' C_ARGS='' NODE_ARGS=() RUN_ARGS=()
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -257,6 +259,7 @@ prepare() {
   require_root "$1" || return 1
   init_state || return 1
   take_lock || return $?
+  CACHE_WRITE=1
   load_options
   save_options
 }
@@ -443,20 +446,41 @@ check_ufw() {
 }
 
 # Freshness: a FLOP Testnet release newer than the one pinned here means this repository is out of date
+# The latest testnet/* tag is kept an hour in $STATE/release-latest ("EPOCH UTC TAG"): re-runs spare GitHub's
+# anonymous API (60 calls an hour). A GitHub error (403 or 429 for its rate limit, 5xx, none) is a WARN, never a failure.
 check_release() {
-  local json latest t
-  if ! t=$(net_time 15 5); then
-    out_of_time "read FLOP's releases"
-    return 3
+  local out code json latest t cached='' when=''
+  if [ -f "$STATE/release-latest" ]; then
+    read -r t when latest < "$STATE/release-latest" 2> /dev/null || t=0
+    if [[ $t =~ ^[0-9]+$ ]] && [ $(($(now) - t)) -lt "$CACHE_TTL" ] && [[ $latest == testnet/* ]]; then
+      cached=" (read at $when, kept for an hour)"
+    fi
   fi
-  if ! json=$(curl -fsS --max-time "$t" -H 'Accept: application/vnd.github+json' "$RELEASE_API" 2> /dev/null) ||
-    ! latest=$(jq -r '[.[] | select(.draft | not) | select(.tag_name | startswith("testnet/"))]
-        | sort_by(.published_at) | last | .tag_name // empty' <<< "$json" 2> /dev/null) || [ -z "$latest" ]; then
-    warn "cannot read FLOP's releases on GitHub: freshness not checked (the genesis check still guards the network identity)"
-    return 0
+  if [ -z "$cached" ]; then
+    if ! t=$(net_time 15 5); then
+      out_of_time "read FLOP's releases"
+      return 3
+    fi
+    out=$(curl -sS --max-time "$t" -H 'Accept: application/vnd.github+json' -w '\n%{http_code}' "$RELEASE_API" 2> /dev/null) || true
+    code=${out##*$'\n'}
+    json=${out%$'\n'*}
+    latest=''
+    if [ "$code" = 200 ]; then
+      latest=$(jq -r '[.[] | select(.draft | not) | select(.tag_name | startswith("testnet/"))]
+        | sort_by(.published_at) | last | .tag_name // empty' <<< "$json" 2> /dev/null) || latest=''
+    fi
+    if [ -z "$latest" ]; then
+      case $code in 403 | 429) code="$code, GitHub's rate limit" ;; '') code=000 ;; esac
+      warn "cannot read FLOP's releases on GitHub (HTTP $code): freshness not checked (the genesis check still guards the network identity)"
+      return 0
+    fi
+    if [ "$CACHE_WRITE" = 1 ] && [ -d "$STATE" ]; then
+      printf '%s %s %s\n' "$(now)" "$(utc)" "$latest" > "$STATE/release-latest.tmp" &&
+        mv -f "$STATE/release-latest.tmp" "$STATE/release-latest"
+    fi
   fi
   if [ "$latest" = "$RELEASE_TAG" ]; then
-    ok "FLOP's latest Testnet release is $RELEASE_TAG, the one pinned here"
+    ok "FLOP's latest Testnet release is $RELEASE_TAG, the one pinned here$cached"
   else
     fail "FLOP published a newer Testnet release ($latest); this repository pins $RELEASE_TAG: it is out of date"
     fix "update this repository (git fetch --tags, then check out its newest tag), or follow FLOP's prep kit directly: $PREP_KIT"
@@ -506,6 +530,76 @@ check_reference_genesis() {
   [ "${1:-}" = quiet ] || ok "FLOP's public RPC reports the pinned genesis ${GENESIS:0:18}..."
 }
 
+readonly REF_DOWN="FLOP's public RPC ($REFERENCE_RPC) is not answering or answered an error"
+
+# Sync progress, kept in $CHECK/progress (key=value): the best block, since when it is the best (epoch and UTC), and
+# a sample (block and epoch), renewed once it is a minute old, with the speed measured between two samples. Read as
+# data, never sourced.
+prog() { sed -n "s/^$1=//p" "$CHECK/progress" 2> /dev/null | tail -n 1; }
+prog_write() { # prog_write BEST SINCE SINCE_UTC SAMPLE_BEST SAMPLE_TIME SPEED
+  printf 'best=%s\nsince=%s\nsince_utc=%s\nsample_best=%s\nsample_time=%s\nspeed=%s\n' "$@" > "$CHECK/progress.tmp" &&
+    mv -f "$CHECK/progress.tmp" "$CHECK/progress"
+}
+# sync_read: S_BEST and S_TARGET (system_syncState), S_FIN (finalized), from the node; empty when unknown
+sync_read() {
+  local st
+  st=$(rpc "$LOCAL_RPC" system_syncState '[]') || st=''
+  S_BEST=$(jq -r '.currentBlock // empty' <<< "$st" 2> /dev/null) || S_BEST=''
+  S_TARGET=$(jq -r '.highestBlock // empty' <<< "$st" 2> /dev/null) || S_TARGET=''
+  [[ $S_BEST =~ ^[0-9]+$ ]] || S_BEST=''
+  [[ $S_TARGET =~ ^[0-9]+$ ]] || S_TARGET=''
+  S_FIN=$(finalized_height "$LOCAL_RPC") || S_FIN=''
+}
+# sync_text PEERS [SPEED]: one line of progress; the speed is the last one measured over a minute or more
+sync_text() {
+  local pct='?' speed=${2:-$(prog speed)}
+  if [ -n "$S_BEST" ] && [ -n "$S_TARGET" ] && [ "$S_TARGET" -gt 0 ]; then
+    pct=$(awk -v b="$S_BEST" -v t="$S_TARGET" 'BEGIN { printf "%.1f", 100 * b / t }')
+  fi
+  printf 'best #%s of #%s (%s %%), finalized #%s, %s peers, %s blocks/s' "${S_BEST:-?}" "${S_TARGET:-?}" "$pct" \
+    "${S_FIN:-?}" "$1" "${speed:-?}"
+}
+# sync_progress IS_SYNCING PEERS: the node is not synced yet. Code 3 with the progress in O_WHY; a best block that
+# stays the same STUCK_LIMIT seconds while syncing: one docker restart of the observer (the prep kit's command, same
+# container, same volume), code 3; stuck again STUCK_LIMIT seconds after that restart: code 1, no second restart.
+sync_progress() {
+  local t best since since_utc text restart_utc sb st speed
+  sync_read
+  O_WHY="the node is syncing: $(sync_text "$2")"
+  [ -n "$S_BEST" ] || return 3
+  t=$(now)
+  best=$(prog best) since=$(prog since) since_utc=$(prog since_utc) sb=$(prog sample_best) st=$(prog sample_time)
+  speed=$(prog speed)
+  if ! [[ $best =~ ^[0-9]+$ ]] || ! [[ $since =~ ^[0-9]+$ ]] || [ "$S_BEST" -gt "$best" ]; then
+    best=$S_BEST since=$t since_utc=$(utc)
+  fi
+  if ! [[ $st =~ ^[0-9]+$ ]] || ! [[ $sb =~ ^[0-9]+$ ]]; then
+    sb=$S_BEST st=$t
+  elif [ $((t - st)) -ge 60 ]; then # a new sample once the last is a minute old: the speed spans a minute or more
+    speed=$(awk -v b="$S_BEST" -v sb="$sb" -v n="$t" -v st="$st" 'BEGIN { printf "%.1f", (b - sb) / (n - st) }')
+    sb=$S_BEST st=$t
+  fi
+  prog_write "$best" "$since" "$since_utc" "$sb" "$st" "$speed"
+  text=$(sync_text "$2" "$speed")
+  O_WHY="the node is syncing: $text"
+  [ "$1" = true ] && [ $((t - since)) -ge "$STUCK_LIMIT" ] || return 3
+  if [ ! -f "$CHECK/auto-restart" ]; then
+    printf '%s %s %s\n' "$t" "$(utc)" "$best" > "$CHECK/auto-restart"
+    warn "sync stuck at best block #$best since $since_utc ($(((t - since) / 60)) min): restarting the observer once (docker restart $CONTAINER: same container, same volume)"
+    if ! docker restart "$CONTAINER" > /dev/null; then
+      fail "docker restart $CONTAINER failed"
+      return 1
+    fi
+    prog_write "$best" "$t" "$(utc)" "$S_BEST" "$t" "$speed"
+    O_WHY="the observer was restarted once after its sync stuck at #$best; its database reopens (a minute or two)"
+    return 3
+  fi
+  read -r _ restart_utc _ < "$CHECK/auto-restart"
+  fail "sync stuck again at best block #$best (finalized #${S_FIN:-?}) since $since_utc, after one automatic restart at $restart_utc; image $IMAGE_REF"
+  fix "tell the user; report it to FLOP with the best block, finalized block, UTC time and image digest above (no second automatic restart)"
+  return 1
+}
+
 # observe: one observation of FLOP's RPC replica guide, into O_*. Codes: 0 done; 1 failed (printed); 3 not yet
 # (local RPC not answering, syncing, no peers, or far behind the reference)
 observe() {
@@ -526,16 +620,6 @@ observe() {
     return 1
   fi
   rc=0
-  check_reference_genesis quiet || rc=$?
-  if [ "$rc" = 3 ]; then
-    O_WHY="not enough time left in this run for the next observation"
-    return 3
-  elif [ "$rc" = 4 ]; then
-    fail "FLOP's public RPC ($REFERENCE_RPC) is not answering"
-    fix "run the same command again in a few minutes"
-  fi
-  [ "$rc" = 0 ] || return 1
-  rc=0
   health=$(rpc "$LOCAL_RPC" system_health '[]') || rc=$?
   if [ "$rc" = 3 ]; then
     O_WHY="not enough time left in this run for the next observation"
@@ -548,18 +632,35 @@ observe() {
   peers=$(jq -r '.peers' <<< "$health")
   [[ $peers =~ ^[0-9]+$ ]] || peers=0
   if [ "$syncing" != false ] || [ "$peers" -lt 1 ]; then
-    O_WHY="the node is syncing (isSyncing: $syncing, peers: $peers)"
-    return 3
+    sync_progress "$syncing" "$peers"
+    return
   fi
   rc=0
+  check_reference_genesis quiet || rc=$?
+  if [ "$rc" = 3 ]; then
+    O_WHY="not enough time left in this run for the next observation"
+    return 3
+  elif [ "$rc" = 4 ]; then
+    O_WHY=$REF_DOWN
+    return 3
+  fi
+  [ "$rc" = 0 ] || return 1
+  rc=0
   local_h=$(finalized_height "$LOCAL_RPC") || rc=$?
-  if [ "$rc" = 0 ]; then ref_h=$(finalized_height "$REFERENCE_RPC") || rc=$?; fi
   if [ "$rc" = 3 ]; then
     O_WHY="not enough time left in this run for the next observation"
     return 3
   elif [ "$rc" != 0 ]; then
-    fail "cannot read the finalized head of the node or of FLOP's public RPC"
+    fail "cannot read the node's finalized head"
     return 1
+  fi
+  ref_h=$(finalized_height "$REFERENCE_RPC") || rc=$?
+  if [ "$rc" = 3 ]; then
+    O_WHY="not enough time left in this run for the next observation"
+    return 3
+  elif [ "$rc" != 0 ]; then
+    O_WHY=$REF_DOWN
+    return 3
   fi
   if [ $((ref_h - local_h)) -gt "$MAX_LAG" ]; then
     O_WHY="the node is catching up (finalized $local_h, FLOP's public RPC $ref_h)"
@@ -569,16 +670,22 @@ observe() {
   [ "$ref_h" -ge "$common" ] || common=$ref_h
   rc=0
   lh=$(rpc "$LOCAL_RPC" chain_getBlockHash "[$common]") || rc=$?
-  if [ "$rc" = 0 ]; then rh=$(rpc "$REFERENCE_RPC" chain_getBlockHash "[$common]") || rc=$?; fi
   peer=''
   if [ "$rc" = 0 ]; then peer=$(rpc "$LOCAL_RPC" system_localPeerId '[]') || rc=$?; fi
   if [ "$rc" = 3 ]; then
     O_WHY="not enough time left in this run for the next observation"
     return 3
-  fi
-  if ! is_hash "$lh" || ! is_hash "$rh"; then
-    fail "no block hash for block $common from the node or from FLOP's public RPC"
+  elif [ "$rc" != 0 ] || ! is_hash "$lh"; then
+    fail "the node returned no block hash for block $common"
     return 1
+  fi
+  rh=$(rpc "$REFERENCE_RPC" chain_getBlockHash "[$common]") || rc=$?
+  if [ "$rc" = 3 ]; then
+    O_WHY="not enough time left in this run for the next observation"
+    return 3
+  elif [ "$rc" != 0 ] || ! is_hash "$rh"; then
+    O_WHY=$REF_DOWN
+    return 3
   fi
   if [ "$lh" != "$rh" ]; then
     fail "block $common: the node has ${lh:0:18}..., FLOP's public RPC has ${rh:0:18}...: the node is on another chain"
@@ -939,6 +1046,7 @@ cmd_start() {
     ok "$CONTAINER started: keyless observer, P2P on 0.0.0.0:30333, public address /ip4/$OPT_IP/tcp/30333"
   fi
   check_rpc_loopback || return 1
+  next "test TCP 30333 from another network now: nc -vz -w 10 $OPT_IP 30333 (from your own machine, not this VPS)"
   next "sudo ./flop-validator check (run it again while it exits 3)"
 }
 # The IPv4 used by start is kept, even when it was detected
@@ -1047,6 +1155,7 @@ cmd_check() {
           return 1
         fi
         now > "$CHECK/restarted-at"
+        rm -f "$CHECK/progress" # the stuck-sync clock starts again after this restart
         echo resync > "$CHECK/phase"
         ;;
       done)
@@ -1182,6 +1291,7 @@ cmd_status() {
   load_options
   info "flop-validator $FLOP_VALIDATOR_VERSION, FLOP release $RELEASE_TAG, image $IMAGE"
   info "public IPv4: ${OPT_IP:-unknown}; provider/region: ${OPT_PROVIDER:-unset}/${OPT_REGION:-unset}; reachability: ${OPT_REACH:-pending}"
+  C_STATUS=none
   if have docker && container_info; then
     info "container $CONTAINER: $C_STATUS"
     [ "$C_IMAGE" = "$IMAGE_REF" ] || warn "container image is not the pinned one"
@@ -1195,9 +1305,31 @@ cmd_status() {
   else
     info "container $CONTAINER: not created"
   fi
-  phase=$(cat "$CHECK/phase" 2> /dev/null || echo 'not started')
-  info "host check: $phase"
+  info "host check: $(check_step)"
+  if [ "$C_STATUS" = running ] && h=$(rpc "$LOCAL_RPC" system_health '[]'); then
+    sync_read
+    info "sync: isSyncing $(jq -r .isSyncing <<< "$h"), $(sync_text "$(jq -r .peers <<< "$h")")"
+  fi
+  if [ -f "$CHECK/auto-restart" ]; then
+    read -r _ h _ < "$CHECK/auto-restart"
+    info "the observer was restarted once by this tool at $h after a stuck sync"
+  fi
   [ ! -f "$STATE/receipt.md" ] || info "receipt: $STATE/receipt.md"
+}
+# check_step: where the host check stands, in words
+check_step() {
+  if [ "$C_STATUS" != running ]; then
+    echo "not running: start the observer (sudo ./flop-validator start)"
+    return
+  fi
+  case $(cat "$CHECK/phase" 2> /dev/null || echo sync) in
+    sync) echo "step 1 of 4: waiting for the node to sync, then observation 1" ;;
+    wait) echo "step 2 of 4: observation 1 done at $(obs obs1 utc); observation 2 is due ${WAIT_BETWEEN} s after it" ;;
+    restart) echo "step 3 of 4: observation 2 done at $(obs obs2 utc); the restart of the observer is next" ;;
+    resync) echo "step 4 of 4: observer restarted; waiting for it to catch up, then observation 3" ;;
+    done) echo "complete: observation 3 done at $(obs obs3 utc); receipt ready" ;;
+    *) echo "unknown state" ;;
+  esac
 }
 
 cmd_stop() {
@@ -1214,14 +1346,56 @@ cmd_stop() {
   info "FLOP's prep kit: delete the volume (docker volume rm $VOLUME) only once your validator join has synced"
 }
 
+# setup: preflight, install, start, check; a step already done is skipped, so that a re-run costs little and calls
+# GitHub's API at most once an hour: a preflight passed by setup less than an hour ago, Docker 28+ and the packages in
+# place, the observer running with the pinned image and arguments.
 cmd_setup() {
-  local rc step
+  local rc step t when v
+  require_root setup || return 1
+  init_state || return 1
+  CACHE_WRITE=1
+  load_options
   for step in preflight install start check; do
     printf '== %s\n' "$step"
+    case $step in
+      preflight)
+        t=0
+        [ ! -f "$STATE/preflight-ok" ] || read -r t when < "$STATE/preflight-ok" 2> /dev/null || t=0
+        if [[ $t =~ ^[0-9]+$ ]] && [ $(($(now) - t)) -lt "$CACHE_TTL" ]; then
+          ok "preflight passed at $when, less than an hour ago: skipped"
+          continue
+        fi
+        ;;
+      install)
+        v=$(docker_client_version)
+        if [ -n "$v" ] && [ "$(major "$v")" -ge "$MIN_DOCKER" ] 2> /dev/null && packages_present; then
+          ok "Docker $v and the packages are in place: install skipped"
+          continue
+        fi
+        ;;
+      start)
+        if observer_in_place; then
+          ok "$CONTAINER is running with the pinned image and arguments: start skipped"
+          continue
+        fi
+        ;;
+    esac
     rc=0
     "cmd_$step" || rc=$?
     [ "$rc" = 0 ] || return "$rc"
+    [ "$step" != preflight ] || printf '%s %s\n' "$(now)" "$(utc)" > "$STATE/preflight-ok"
   done
+}
+packages_present() {
+  local pkg
+  for pkg in "${PACKAGES[@]}"; do dpkg -s "$pkg" > /dev/null 2>&1 || return 1; done
+}
+# observer_in_place: the observer runs with the pinned image and the arguments of this IPv4, on the pinned spec
+observer_in_place() {
+  [ -n "$OPT_IP" ] && have docker && container_info && [ "$C_STATUS" = running ] && [ "$C_IMAGE" = "$IMAGE_REF" ] &&
+    spec_ok || return 1
+  node_args
+  [ "$C_ARGS" = "$(printf '%s\n' "${NODE_ARGS[@]}" | jq -R . | jq -sc .)" ]
 }
 
 cmd_help() {

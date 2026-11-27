@@ -34,14 +34,26 @@ As root, `sudo` may be missing (Debian): drop it then. Each command returns with
 network calls included, so one call fits your tool's time limit. Long steps (apt, image pull) run in a systemd unit on
 the VPS and survive a cut SSH session; the next run picks them up.
 
+## Step 0: SSH access by key
+
+```bash
+ssh -o BatchMode=yes root@<IPv4> true
+```
+
+It must exit 0. If it fails (`Permission denied`, or it would ask for a password), stop there: ask the user to add
+their SSH public key to the VPS themselves, for example with `ssh-copy-id root@<IPv4>` from their own machine, or in
+the provider's panel. Never ask for, type or store a password; run this check again once the user says the key is in.
+
 ## Get the repository on the VPS
 
 Clone the release tag, or update an earlier clone to it. Do not pipe anything from the internet into a shell.
 
 ```bash
-ssh root@<IPv4> 'command -v git > /dev/null || { apt-get update -q && apt-get install -y -q git; }'
-ssh root@<IPv4> 'if [ -d ~/flop-validator/.git ]; then git -C ~/flop-validator fetch --tags && git -C ~/flop-validator checkout v0.1.1; else git clone --branch v0.1.1 --depth 1 https://github.com/Syphiliis/flop-validator.git ~/flop-validator; fi'
+ssh root@<IPv4> 'command -v git > /dev/null || { apt-get -o DPkg::Lock::Timeout=600 update -q && apt-get -o DPkg::Lock::Timeout=600 install -y -q git; }'
+ssh root@<IPv4> 'if [ -d ~/flop-validator/.git ]; then git -C ~/flop-validator fetch --tags && git -C ~/flop-validator checkout v0.1.2; else git clone --branch v0.1.2 --depth 1 https://github.com/Syphiliis/flop-validator.git ~/flop-validator; fi'
 ```
+
+A fresh VPS often runs its own package updates at first boot: the git line then waits for them (up to 10 minutes).
 
 ## Sequence
 
@@ -52,16 +64,28 @@ ssh root@<IPv4> 'cd ~/flop-validator && sudo ./flop-validator preflight --public
 ssh root@<IPv4> 'cd ~/flop-validator && sudo ./flop-validator setup --public-ip <IPv4> --provider "<provider>" --region "<region>"'
 ```
 
-`preflight` changes nothing; read its `WARN:` lines and tell the user about them. `setup` runs `preflight`, `install`,
-`start` and `check` in order and stops at the first failure. While it exits 3, call it again, one call per tool call
-(options are remembered, so no option is needed again):
+`preflight` changes nothing; read its `WARN:` lines and tell the user about them. A `WARN:` on resources (fewer than 8
+cores, less than 32 GB of RAM, less than 100 GB free) does not stop you: go on, tell the user, and the receipt records
+the capacity the host really has. `setup` runs `preflight`, `install`, `start` and `check` in order and stops at the
+first failure. While it exits 3, call it again, one call per tool call (options are remembered, so no option is needed
+again; steps already done are skipped):
 
 ```bash
 ssh root@<IPv4> 'cd ~/flop-validator && sudo ./flop-validator setup'
 ```
 
-Never wrap the calls in a shell loop: a loop runs inside one tool call and passes your tool's time limit. Between two
-calls you may wait about 10 seconds.
+Never wrap the calls in a shell loop: a loop runs inside one tool call and passes your tool's time limit. Call again
+right away: each call already waits up to 90 seconds.
+
+**How long.** FLOP's prep kit says a full sync takes "a few minutes". The run of 27 November 2026 took about 70
+minutes of sync on a small VPS (4 vCPU, 8 GB of RAM, network head near block 258 000), and the head grows every day:
+plan an hour or more.
+While the node syncs, each `WAIT:` line gives the best block, the network head, the percentage, the finalized block, the
+peers and the speed: pass it on to the user from time to time. `sudo ./flop-validator status` gives the same, and the
+step of the check.
+
+**Test the reachability as soon as `start` is done** (when `setup` reaches `== check`): see "Reachability" below. No
+need to wait for the sync.
 
 You may also run the steps one by one: `sudo ./flop-validator install`, `sudo ./flop-validator start`,
 `sudo ./flop-validator check`. `sudo ./flop-validator status` shows where it stands at any time.
@@ -83,9 +107,18 @@ observer; a third one after it catches up. Each compares the finalized block has
 (`https://testnet.flop.network/`) at the lower of the two finalized heights. Heights must increase, the Peer ID must not
 change.
 
-**When to stop.** Stop and report to the user if: the same `FAIL:` comes back after you applied its `FIX:` once;
-`check` still exits 3 with "syncing" or "catching up" after 60 minutes; the tool says "out of date"; anything asks for
-a key, a password or a payment.
+**FLOP's public RPC down.** When FLOP's public RPC does not answer or answers an error, the tool exits 3 ("FLOP's
+public RPC ... is not answering"): run it again later; it is not a failure.
+
+**Stuck sync.** If the node's best block stays the same for 15 minutes while it syncs, the tool restarts the observer
+once by itself (`docker restart flop-testnet-observer`, the prep kit's command: same container, same volume) and exits
+3; the node's RPC is then silent for a minute or two (exit 3 too). If the sync sticks again for 15 minutes, the tool
+fails with `FIX: tell the user; report it to FLOP`: do exactly that, with the lines it printed. Never restart the
+observer again yourself.
+
+**When to stop.** Stop and report to the user if: the same `FAIL:` comes back after you applied its `FIX:` once; the
+tool fails on a stuck sync; the tool says "out of date"; `check` has not finished after 3 hours although the best block
+advances; anything asks for a key, a password or a payment.
 
 ## Reachability (from another network)
 
@@ -95,10 +128,10 @@ From your own machine (not the VPS):
 nc -vz -w 10 <IPv4> 30333
 ```
 
-`succeeded` / `open` means ok. Then record it on the VPS:
+`succeeded` / `open` means ok. Then record it on the VPS (double quotes outside, single quotes inside):
 
 ```bash
-sudo ./flop-validator receipt --reachability ok --reachability-detail 'nc -vz from <where>, <UTC time>'
+ssh root@<IPv4> "cd ~/flop-validator && sudo ./flop-validator receipt --reachability ok --reachability-detail 'nc -vz from <where> at <UTC time>'"
 ```
 
 Use `--reachability failed` if it does not connect, and tell the user to open TCP 30333 in the provider's firewall
@@ -118,6 +151,9 @@ panel. If you run on the VPS itself, leave it `pending` and give the user the `n
 | `cannot download` | network | run again later |
 | `on another chain` / `Peer ID changed` / `finality is not advancing` | real problem | stop; give the user the output; do not delete the volume |
 | `WAIT: another flop-validator command is running` | two runs at once | wait, run again |
+| `WAIT: FLOP's public RPC ... is not answering` | FLOP's side | run again later |
+| `WAIT: the node is syncing: best #…` | sync in progress | run again; pass the progress on to the user |
+| `FAIL: sync stuck again at best block #…` | sync stuck after the one automatic restart | stop; tell the user; report it to FLOP with the printed lines |
 
 ## What you give the user
 
