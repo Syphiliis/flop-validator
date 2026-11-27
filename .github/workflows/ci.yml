@@ -16,10 +16,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Tools
-        run: apt-get update -qq && apt-get install -y -qq shellcheck jq
+        run: apt-get update -qq && apt-get install -y -qq ca-certificates curl jq
+      - name: ShellCheck 0.11.0, the version this repository is linted with (Ubuntu's 0.9.0 reports false positives)
+        shell: bash
+        run: |
+          set -euo pipefail
+          v=0.11.0
+          sum="b7af85e41cc99489 dcc21d66c6d5f368 5138f06d34651e6d 34b42ec6d54fe6f6"
+          curl -fsSL -o /tmp/shellcheck.tar.gz \
+            "https://github.com/koalaman/shellcheck/releases/download/v$v/shellcheck-v$v.linux.x86_64.tar.gz"
+          echo "${sum// /}  /tmp/shellcheck.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/shellcheck.tar.gz -C /tmp
+          install -m 0755 "/tmp/shellcheck-v$v/shellcheck" /usr/local/bin/shellcheck
+          shellcheck --version
       - name: Shellcheck
         run: shellcheck -x flop-validator tests/test.sh tests/pins_online.sh
       - name: Test bench (fakes only)
+        if: success() || failure()
         run: bash tests/test.sh ./flop-validator
 
   install:

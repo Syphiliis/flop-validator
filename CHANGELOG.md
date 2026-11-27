@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- CI only: ShellCheck 0.11.0 installed from its official release and checked by SHA-256 (the 0.9.0 of Ubuntu 24.04
+  reported false positives on functions called indirectly); the test bench now runs even when the lint step fails.
+  `flop-validator` is unchanged.
+
 ## 0.1.0 (2026-11-27)
 
 First version. Follows FLOP's release `testnet/v0.1.0-early.1` and section 3 of FLOP's validator prep kit, read on
