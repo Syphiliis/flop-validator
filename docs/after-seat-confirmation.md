@@ -18,6 +18,9 @@ When they differ, the first one wins:
 
 `JOIN.md` in bundle `0.5.0-testnet.2` still installs an older FLOP CLI (0.9.1). The release notes and the prep kit say
 to use **FLOP CLI 0.10.2 or later**: "earlier versions can stop a sponsored join before its session keys are set".
+This repository asks for **0.10.3 or later**, because of FLOP's CLI release notes (`releases/cli/v0.10.3.md` in
+`flop-labs/network`): `flop validator join` reaches `ready_for_promotion` once its `session.setKeys` finalizes; before,
+every run after the call landed stopped in `retry_pending` and recreated the node.
 
 ## Steps
 
@@ -39,14 +42,14 @@ to use **FLOP CLI 0.10.2 or later**: "earlier versions can stop a sponsored join
    Open TCP **30333** (P2P) and **7001** (filtered DA) to the internet. Keep 9944 (RPC), 9615 (metrics) and 7000 (raw DA)
    private.
 
-3. **FLOP CLI 0.10.2 or later**, installed at one exact version, in its own directory owned by the service user (the
+3. **FLOP CLI 0.10.3 or later**, installed at one exact version, in its own directory owned by the service user (the
    join keeps using that path):
 
    ```bash
-   v=0.10.2   # or the newer version that FLOP's release notes name
+   v=0.10.3   # or the newer version that FLOP's release notes name
    npm install --prefix "$HOME/.local/share/flop-cli/$v" "@flop-labs/cli@$v"
    export PATH="$HOME/.local/share/flop-cli/$v/node_modules/.bin:$PATH"
-   flop --version   # must print 0.10.2 or later
+   flop --version   # must print 0.10.3 or later
    ```
 
 4. **Download and check the joining bundle** from FLOP's release `testnet/v0.1.0-early.1`:
@@ -91,7 +94,7 @@ to use **FLOP CLI 0.10.2 or later**: "earlier versions can stop a sponsored join
    to FLOP.
 
 7. **If an older CLI stopped your join as `blocked`**: stop the unit, move `.join-status.json` aside (keep
-   `.validator-join.json`), install CLI 0.10.2 or later, and rerun the same join command.
+   `.validator-join.json`), install CLI 0.10.3 or later, and rerun the same join command.
 
 8. **Delete the observer volume only once the join has synced**:
 

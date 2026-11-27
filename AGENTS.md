@@ -40,7 +40,7 @@ Clone the release tag, or update an earlier clone to it. Do not pipe anything fr
 
 ```bash
 ssh root@<IPv4> 'command -v git > /dev/null || { apt-get update -q && apt-get install -y -q git; }'
-ssh root@<IPv4> 'if [ -d ~/flop-validator/.git ]; then git -C ~/flop-validator fetch --tags && git -C ~/flop-validator checkout v0.1.0; else git clone --branch v0.1.0 --depth 1 https://github.com/Syphiliis/flop-validator.git ~/flop-validator; fi'
+ssh root@<IPv4> 'if [ -d ~/flop-validator/.git ]; then git -C ~/flop-validator fetch --tags && git -C ~/flop-validator checkout v0.1.1; else git clone --branch v0.1.1 --depth 1 https://github.com/Syphiliis/flop-validator.git ~/flop-validator; fi'
 ```
 
 ## Sequence

@@ -14,7 +14,7 @@
 set -uo pipefail
 umask 022
 
-readonly FLOP_VALIDATOR_VERSION=0.1.0
+readonly FLOP_VALIDATOR_VERSION=0.1.1
 readonly REPO=https://github.com/Syphiliis/flop-validator
 
 # Pinned inputs, from FLOP's release "FLOP Testnet v0.1.0-early.1" (https://github.com/flop-labs/network/releases)

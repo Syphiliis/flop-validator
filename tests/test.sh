@@ -787,7 +787,7 @@ for f in "$ROOT_DIR/README.md" "$ROOT_DIR/AGENTS.md" "$ROOT_DIR"/docs/*.md; do
 done
 check "docs/after-seat-confirmation.md installs no @flop-labs/cli 0.9" \
   eval '[ -f "$ROOT_DIR/docs/after-seat-confirmation.md" ] && ! grep -qE "@flop-labs/cli@0\.9" "$ROOT_DIR/docs/after-seat-confirmation.md"'
-check "docs/after-seat-confirmation.md asks for CLI 0.10.2 or later" grep -qF "0.10.2" "$ROOT_DIR/docs/after-seat-confirmation.md"
+check "docs/after-seat-confirmation.md asks for CLI 0.10.3 or later" grep -qF "v=0.10.3" "$ROOT_DIR/docs/after-seat-confirmation.md"
 check "AGENTS.md: post only the receipt, no promotion in FLOP's issues" grep -qiF "no promotion" "$ROOT_DIR/AGENTS.md"
 check "CLAUDE.md imports AGENTS.md" grep -qxF "@AGENTS.md" "$ROOT_DIR/CLAUDE.md"
 check "AGENTS.md and README.md wrap no command in a shell loop (one tool call per command)" \
@@ -797,7 +797,7 @@ check "AGENTS.md: every SSH command enters the repository first" \
 check "AGENTS.md: the clone is idempotent (fetch and checkout when the folder exists)" \
   eval 'grep -qF "git -C ~/flop-validator fetch --tags && git -C ~/flop-validator checkout v" "$ROOT_DIR/AGENTS.md"'
 check "docs/after-seat-confirmation.md installs the CLI at one exact version" \
-  eval 'grep -qF "\"@flop-labs/cli@\$v\"" "$ROOT_DIR/docs/after-seat-confirmation.md" && grep -qE "^ *v=0\.10\.2" "$ROOT_DIR/docs/after-seat-confirmation.md"'
+  eval 'grep -qF "\"@flop-labs/cli@\$v\"" "$ROOT_DIR/docs/after-seat-confirmation.md" && grep -qE "^ *v=0\.10\.3" "$ROOT_DIR/docs/after-seat-confirmation.md"'
 check "docs/after-seat-confirmation.md gives the bundle URL and checks SHA256SUMS" \
   eval 'grep -qF "releases/download/testnet/v0.1.0-early.1/validator-public-testnet-0.5.0-testnet.2.tar.gz" "$ROOT_DIR/docs/after-seat-confirmation.md" && grep -qF "sha256sum -c SHA256SUMS" "$ROOT_DIR/docs/after-seat-confirmation.md"'
 check "README promises no sync duration of its own" eval '! grep -qiE "sync takes a few minutes\)" "$ROOT_DIR/README.md" && grep -qF "it can take longer" "$ROOT_DIR/README.md"'

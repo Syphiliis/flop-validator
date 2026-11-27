@@ -1,10 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 (2026-11-27)
+
+- Asks for FLOP CLI 0.10.3 or later (docs/after-seat-confirmation.md, README.md): from 0.10.3, `flop validator join`
+  reaches `ready_for_promotion` once its `session.setKeys` finalizes; before, every run after the call landed stopped
+  in `retry_pending` and recreated the node (FLOP's `releases/cli/v0.10.3.md`). FLOP's Testnet release notes still say
+  "0.10.2 or later".
 
 - CI only: ShellCheck 0.11.0 installed from its official release and checked by SHA-256 (the 0.9.0 of Ubuntu 24.04
   reported false positives on functions called indirectly); the test bench now runs even when the lint step fails.
-  `flop-validator` is unchanged.
+  `flop-validator` itself changes only by its version number.
 
 ## 0.1.0 (2026-11-27)
 

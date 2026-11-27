@@ -40,7 +40,7 @@ Copy this to your AI assistant (Claude Code, Codex, Cursor or any agent that can
 
 ```text
 Set up a FLOP Testnet validator host check on my VPS with https://github.com/Syphiliis/flop-validator
-(tag v0.1.0). Read its AGENTS.md first and follow it exactly.
+(tag v0.1.1). Read its AGENTS.md first and follow it exactly.
 VPS: ssh root@<VPS_IPV4>    Provider: <provider>    Region: <region>
 When it is done, give me the receipt, the reachability result and what I still have to do.
 ```
@@ -69,7 +69,7 @@ No AI? Run the same commands yourself on the VPS (see [AGENTS.md](AGENTS.md) for
    and tick the form's three "Before submitting" boxes. Post only the receipt: the issue is public.
 3. Wait for FLOP to confirm your seat. Do not create session keys or register before that.
 4. After the seat confirmation, follow FLOP's join procedure: [docs/after-seat-confirmation.md](docs/after-seat-confirmation.md)
-   lists FLOP's sources, in order, and the traps (FLOP CLI 0.10.2 or later; never `validators.register` yourself).
+   lists FLOP's sources, in order, and the traps (FLOP CLI 0.10.3 or later; never `validators.register` yourself).
 
 FLOP also publishes an agent skill,
 [`setup-validator`](https://docs.flop.network/skills/setup-validator/SKILL.md): it describes FLOP's assisted Devnet
